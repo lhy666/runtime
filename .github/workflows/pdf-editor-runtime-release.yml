@@ -186,9 +186,13 @@ jobs:
           if [[ -d "/Applications/Xcode_26.0.app" ]]; then
             sudo xcode-select -s "/Applications/Xcode_26.0.app"
           else
-            ls -d /Applications/Xcode*.app || true
-            xcode-select -p
+            latest_xcode="$(ls -d /Applications/Xcode_*.app 2>/dev/null | sort -V | tail -n1 || true)"
+            if [[ -n "$latest_xcode" ]]; then
+              sudo xcode-select -s "$latest_xcode"
+            fi
           fi
+          xcode-select -p
+          xcodebuild -version
 
       - name: Install Windows deps
         if: runner.os == 'Windows'
@@ -247,6 +251,20 @@ jobs:
           node-version: 22
           cache: pnpm
           cache-dependency-path: viewer/pnpm-lock.yaml
+
+      - name: Select Xcode
+        if: runner.os == 'macOS'
+        run: |
+          if [[ -d "/Applications/Xcode_26.0.app" ]]; then
+            sudo xcode-select -s "/Applications/Xcode_26.0.app"
+          else
+            latest_xcode="$(ls -d /Applications/Xcode_*.app 2>/dev/null | sort -V | tail -n1 || true)"
+            if [[ -n "$latest_xcode" ]]; then
+              sudo xcode-select -s "$latest_xcode"
+            fi
+          fi
+          xcode-select -p
+          xcodebuild -version
 
       - name: Install viewer dependencies
         shell: bash
@@ -337,6 +355,20 @@ jobs:
           node-version: 22
           cache: pnpm
           cache-dependency-path: viewer/pnpm-lock.yaml
+
+      - name: Select Xcode
+        if: runner.os == 'macOS'
+        run: |
+          if [[ -d "/Applications/Xcode_26.0.app" ]]; then
+            sudo xcode-select -s "/Applications/Xcode_26.0.app"
+          else
+            latest_xcode="$(ls -d /Applications/Xcode_*.app 2>/dev/null | sort -V | tail -n1 || true)"
+            if [[ -n "$latest_xcode" ]]; then
+              sudo xcode-select -s "$latest_xcode"
+            fi
+          fi
+          xcode-select -p
+          xcodebuild -version
 
       - name: Install viewer runtime dependencies
         run: |

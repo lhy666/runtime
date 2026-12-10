@@ -782,20 +782,29 @@ TEST_F(CPDFGenerateAPTest, HighlightUsesOrientedQuad) {
   EXPECT_TRUE(content.Contains("0 10 m 0 20 l 10 20 l 10 10 l h f\n"));
 }
 
+// EmbedPDF(baidu-annot-appearance): underline/squiggly use proportional descender-clearing offsets and cubic Bezier waves.
 TEST_F(CPDFGenerateAPTest, LineMarkupUsesOrientedQuad) {
   const std::vector<float> quad = {0, 10, 0, 20, 10, 10, 10, 20};
   const ByteString underline = GenerateTextMarkupAPContent(
       "Underline", CPDF_Annot::Subtype::UNDERLINE, quad);
-  EXPECT_TRUE(underline.Contains("9 10 m 9 20 l S\n"));
+  EXPECT_TRUE(underline.Contains("0.75 w 10.75 10 m 10.75 20 l S\n"))
+      << underline;
 
   const ByteString strikeout = GenerateTextMarkupAPContent(
       "StrikeOut", CPDF_Annot::Subtype::STRIKEOUT, quad);
-  EXPECT_TRUE(strikeout.Contains("5 10 m 5 20 l S\n"));
+  EXPECT_TRUE(strikeout.Contains("5 10 m 5 20 l S\n")) << strikeout;
 
   const ByteString squiggly = GenerateTextMarkupAPContent(
       "Squiggly", CPDF_Annot::Subtype::SQUIGGLY, quad);
-  EXPECT_TRUE(
-      squiggly.Contains("8 10 m 10 12 l 8 14 l 10 16 l 8 18 l 10 20 l S\n"));
+  EXPECT_TRUE(squiggly.Contains("0.75 w 11.25 10 m ")) << squiggly;
+  EXPECT_TRUE(squiggly.Contains(" 11.25 20 c S\n")) << squiggly;
+  int curve_count = 0;
+  size_t pos = 0;
+  while (const std::optional<size_t> found = squiggly.Find(" c ", pos)) {
+    ++curve_count;
+    pos = *found + 3;
+  }
+  EXPECT_EQ(5, curve_count) << squiggly;
 }
 
 TEST_F(CPDFGenerateAPTest, MalformedTextMarkupFallsBackToAllCornerBounds) {

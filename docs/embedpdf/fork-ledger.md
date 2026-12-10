@@ -659,7 +659,7 @@ goes in our `public/epdf_<name>.h`, never in upstream's header. The implementati
 **Rule.** Generate proportional descender-clearing markup APs, synthetic bold/italic + COLR/CBDT color emoji FreeText APs, centered/fitted redaction `/OverlayText`, and nested Form blend-mode inspection directly in PDFium.
 **Why.** Eliminates temporary JS multi-document PDF appearance hacks and live-page redaction stamping.
 **Where.** `core/fpdfdoc/cpdf_appearancegenerator_freetext.cpp`, `cpdf_appearancegenerator_markup.cpp`, `cpdf_appearancegenerator_redaction.cpp`, `fpdfsdk/epdf_annot.cpp`, `fpdfsdk/epdf_baidu_annot.cpp`.
-**Guarded by.** SDK annotation and redaction integration tests.
+**Guarded by.** SDK annotation and redaction integration tests and `CPDFGenerateAPTest.LineMarkupUsesOrientedQuad`.
 **When upstream touches this.** Preserve synthetic bold/italic, color emoji, markup envelope math, and redaction centering hooks.
 
 ### baidu-page-decorations
