@@ -1,0 +1,18 @@
+diff --git a/packages/engine/runtime/build/CMakeLists.txt b/packages/engine/runtime/build/CMakeLists.txt
+index 100768b..546d7b1 100644
+--- a/packages/engine/runtime/build/CMakeLists.txt
++++ b/packages/engine/runtime/build/CMakeLists.txt
+@@ -83,3 +83,13 @@ set_target_properties(${PROJECT_NAME} PROPERTIES
+   SUFFIX ".node"
+   OUTPUT_NAME "pdf-runtime"
+ )
++
++if(WIN32)
++  if(NOT DEFINED PDF_EDITOR_DELAY_LOAD_HOOK)
++    message(FATAL_ERROR "PDF_EDITOR_DELAY_LOAD_HOOK is required on Windows")
++  endif()
++  file(TO_CMAKE_PATH "${PDF_EDITOR_DELAY_LOAD_HOOK}" PDF_EDITOR_DELAY_LOAD_HOOK_CMAKE)
++  target_sources(${PROJECT_NAME} PRIVATE "${PDF_EDITOR_DELAY_LOAD_HOOK_CMAKE}")
++  target_link_options(${PROJECT_NAME} PRIVATE "/DELAYLOAD:NODE.EXE")
++  target_link_libraries(${PROJECT_NAME} PRIVATE delayimp)
++endif()

@@ -1,0 +1,425 @@
+name: Release PDF Editor Runtime
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: Full 40-char commit SHA on pdf-editor/main to build and release
+        required: true
+      viewer_ref:
+        description: Optional embedpdf/embed-pdf-viewer ref override (defaults to viewer.lock)
+        required: false
+        default: ''
+      run_source_tests:
+        description: Run PDFium unit and embedder tests (linux-x64)
+        type: boolean
+        required: false
+        default: true
+      publish:
+        description: Create immutable GitHub Release
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pdf-editor-runtime-${{ inputs.commit }}
+  cancel-in-progress: false
+
+env:
+  EMSDK_VERSION: 3.1.72
+  DEPOT_TOOLS_WIN_TOOLCHAIN: 0
+
+jobs:
+  gate:
+    name: Verify commit reachability and C APIs
+    runs-on: ubuntu-24.04
+    outputs:
+      sha: ${{ steps.resolve.outputs.sha }}
+      viewer_repo: ${{ steps.viewer.outputs.repo }}
+      viewer_commit: ${{ steps.viewer.outputs.commit }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.commit }}
+          fetch-depth: 0
+
+      - name: Fetch pdf-editor/main tip
+        shell: bash
+        run: git fetch --no-tags origin refs/heads/pdf-editor/main:refs/remotes/origin/pdf-editor/main
+
+      - name: Verify reachability and release immutability
+        id: resolve
+        shell: bash
+        run: |
+          raw="${{ inputs.commit }}"
+          sha="$(git rev-parse --verify "${raw}^{commit}")"
+          if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Invalid commit SHA: $raw" >&2
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$sha" origin/pdf-editor/main; then
+            echo "Commit $sha is not reachable from origin/pdf-editor/main" >&2
+            exit 1
+          fi
+          if gh release view "pdf-editor-runtime-$sha" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            echo "Release pdf-editor-runtime-$sha already exists; releases are immutable" >&2
+            exit 1
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+      - name: Check C API header parity
+        shell: bash
+        run: python3 scripts/embedpdf-runtime/check-c-api.py
+
+      - name: Resolve viewer lock
+        id: viewer
+        shell: bash
+        run: |
+          read -r lock_repo lock_commit < scripts/pdf-editor-runtime/viewer.lock
+          override="${{ inputs.viewer_ref }}"
+          if [[ -n "$override" ]]; then
+            echo "commit=$override" >> "$GITHUB_OUTPUT"
+          else
+            echo "commit=$lock_commit" >> "$GITHUB_OUTPUT"
+          fi
+          echo "repo=$lock_repo" >> "$GITHUB_OUTPUT"
+
+  source-tests:
+    name: Source tests (Linux x64)
+    needs: gate
+    if: ${{ inputs.run_source_tests == true }}
+    runs-on: ubuntu-24.04
+    env:
+      PDF_RUNTIME_FORK_URL: https://github.com/${{ github.repository }}.git
+      PDF_RUNTIME_REF: ${{ needs.gate.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.gate.outputs.sha }}
+
+      - name: Install depot_tools
+        shell: bash
+        run: |
+          git clone https://chromium.googlesource.com/chromium/tools/depot_tools.git "$RUNNER_TEMP/depot_tools"
+          echo "$RUNNER_TEMP/depot_tools" >> "$GITHUB_PATH"
+
+      - name: Install Linux base deps
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake clang lld curl g++ pkg-config tar
+
+      - name: Install independent save checker
+        shell: bash
+        run: |
+          python3 -m venv "$RUNNER_TEMP/save-check"
+          "$RUNNER_TEMP/save-check/bin/python" -m pip install -r testing/tools/requirements-save-check.txt
+          echo "EPDF_SAVE_CHECK_PYTHON=$RUNNER_TEMP/save-check/bin/python" >> "$GITHUB_ENV"
+
+      - name: Run PDFium unit and embedder tests
+        shell: bash
+        run: scripts/embedpdf-runtime/test-target.sh linux-x64
+
+      - name: Upload PDFium test results
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: pdfium-source-test-results-linux-x64
+          path: out/embedpdf-runtime-test-results/linux-x64/
+          if-no-files-found: ignore
+
+  libembedpdf:
+    name: Build libembedpdf (${{ matrix.target }})
+    needs: gate
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: wasm32,       runner: ubuntu-24.04 }
+          - { target: darwin-arm64, runner: macos-15 }
+          - { target: darwin-x64,   runner: macos-15 }
+          - { target: win32-x64,    runner: windows-2022 }
+    env:
+      PDF_RUNTIME_FORK_URL: https://github.com/${{ github.repository }}.git
+      PDF_RUNTIME_REF: ${{ needs.gate.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.gate.outputs.sha }}
+
+      - name: Install depot_tools
+        shell: bash
+        run: |
+          git clone https://chromium.googlesource.com/chromium/tools/depot_tools.git "$RUNNER_TEMP/depot_tools"
+          echo "$RUNNER_TEMP/depot_tools" >> "$GITHUB_PATH"
+
+      - name: Install Linux base deps
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake curl g++ pkg-config tar
+
+      - name: Install Emscripten
+        if: matrix.target == 'wasm32'
+        shell: bash
+        env:
+          DEPOT_TOOLS_PYTHON_BYPASS: '1'
+        run: |
+          mkdir -p third_party
+          git clone https://github.com/emscripten-core/emsdk.git third_party/emsdk
+          third_party/emsdk/emsdk install "$EMSDK_VERSION"
+          third_party/emsdk/emsdk activate "$EMSDK_VERSION"
+          echo "$PWD/third_party/emsdk/upstream/emscripten" >> "$GITHUB_PATH"
+          echo "$PWD/third_party/emsdk/upstream/bin" >> "$GITHUB_PATH"
+
+      - name: Select Xcode
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          if [[ -d "/Applications/Xcode_26.0.app" ]]; then
+            sudo xcode-select -s "/Applications/Xcode_26.0.app"
+          else
+            ls -d /Applications/Xcode*.app || true
+            xcode-select -p
+          fi
+
+      - name: Install Windows deps
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $kitsRoot = 'C:\Program Files (x86)\Windows Kits\10\bin'
+          $sdk = Get-ChildItem $kitsRoot -Directory |
+            Where-Object { $_.Name -match '^\d+\.\d+\.\d+\.\d+$' } |
+            Sort-Object Name -Descending |
+            Select-Object -First 1
+          if ($null -eq $sdk) {
+            throw "No Windows SDK version directory found in $kitsRoot"
+          }
+          $rcPath = Join-Path $sdk.FullName 'x64'
+          if (!(Test-Path (Join-Path $rcPath 'rc.exe'))) {
+            throw "rc.exe not found in $rcPath"
+          }
+          $rcPath | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "EMBEDPDF_WIN_SDK_VERSION=$($sdk.Name)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Build target
+        shell: bash
+        run: scripts/embedpdf-runtime/build-target.sh "${{ matrix.target }}"
+
+      - name: Package target
+        shell: bash
+        run: scripts/embedpdf-runtime/package-target.sh "${{ matrix.target }}"
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: libembedpdf-runtime-${{ matrix.target }}
+          path: out/embedpdf-runtime-artifacts/*.tar.gz
+
+  bindings:
+    name: Build wasm32 and generated bindings
+    needs: [gate, libembedpdf]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.gate.outputs.sha }}
+          path: runtime-repo
+
+      - uses: actions/checkout@v6
+        with:
+          repository: ${{ needs.gate.outputs.viewer_repo }}
+          ref: ${{ needs.gate.outputs.viewer_commit }}
+          path: viewer
+
+      - uses: pnpm/action-setup@v5
+        with:
+          version: 10.34.0
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: viewer/pnpm-lock.yaml
+
+      - name: Install viewer dependencies
+        shell: bash
+        run: |
+          pnpm --dir viewer install --frozen-lockfile --filter @embedpdf/engine-runtime... || \
+            pnpm --dir viewer install --frozen-lockfile
+
+      - name: Install Emscripten
+        shell: bash
+        run: |
+          git clone https://github.com/emscripten-core/emsdk.git "$RUNNER_TEMP/emsdk"
+          "$RUNNER_TEMP/emsdk/emsdk" install "$EMSDK_VERSION"
+          "$RUNNER_TEMP/emsdk/emsdk" activate "$EMSDK_VERSION"
+          echo "$RUNNER_TEMP/emsdk/upstream/emscripten" >> "$GITHUB_PATH"
+          echo "$RUNNER_TEMP/emsdk/upstream/bin" >> "$GITHUB_PATH"
+
+      - uses: actions/download-artifact@v7
+        with:
+          name: libembedpdf-runtime-wasm32
+          path: artifacts/libembedpdf-wasm32
+
+      - name: Compute viewer build inputs fingerprint before patching
+        shell: bash
+        run: |
+          node runtime-repo/scripts/pdf-editor-runtime/assemble-release.mjs --self-test
+          node runtime-repo/scripts/pdf-editor-runtime/assemble-release.mjs \
+            --compute-viewer-inputs \
+            --viewer-dir=viewer \
+            --viewer-repo="${{ needs.gate.outputs.viewer_repo }}" \
+            --repo-root=runtime-repo \
+            --out-json=out/viewer-inputs.json
+
+      - name: Build wasm32 runtime and deterministic bindings
+        shell: bash
+        run: |
+          tarball="$(find artifacts/libembedpdf-wasm32 -name '*.tar.gz' | head -n1)"
+          bash runtime-repo/scripts/pdf-editor-runtime/build-bindings.sh viewer "$tarball"
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: wasm32-payload
+          path: viewer/packages/engine/runtime/npm/wasm32/lib/*
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: generated-bindings
+          path: |
+            viewer/packages/engine/runtime/src/core/pdf-functions.generated.ts
+            viewer/packages/engine/runtime/build/generated/*
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: viewer-inputs
+          path: out/viewer-inputs.json
+
+  napi:
+    name: Build N-API addon (${{ matrix.target }})
+    needs: [gate, libembedpdf, bindings]
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: darwin-arm64, runner: macos-15 }
+          - { target: darwin-x64,   runner: macos-15 }
+          - { target: win32-x64,    runner: windows-2022 }
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.gate.outputs.sha }}
+          path: runtime-repo
+
+      - uses: actions/checkout@v6
+        with:
+          repository: ${{ needs.gate.outputs.viewer_repo }}
+          ref: ${{ needs.gate.outputs.viewer_commit }}
+          path: viewer
+
+      - uses: pnpm/action-setup@v5
+        with:
+          version: 10.34.0
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: viewer/pnpm-lock.yaml
+
+      - name: Install viewer runtime dependencies
+        run: |
+          pnpm --dir viewer install --frozen-lockfile --filter @embedpdf/engine-runtime... || \
+            pnpm --dir viewer install --frozen-lockfile
+
+      - uses: actions/download-artifact@v7
+        with:
+          name: libembedpdf-runtime-${{ matrix.target }}
+          path: artifacts/libembedpdf
+
+      - uses: actions/download-artifact@v7
+        with:
+          name: generated-bindings
+          path: artifacts/generated-bindings
+
+      - name: Build N-API addon
+        run: |
+          tarball="$(find artifacts/libembedpdf -name '*.tar.gz' | head -n1)"
+          gen_dir="$(dirname "$(find artifacts/generated-bindings -name 'functions.json' | head -n1)")"
+          bash runtime-repo/scripts/pdf-editor-runtime/build-napi.sh \
+            "${{ matrix.target }}" viewer "$tarball" "$gen_dir" runtime-repo
+
+      - name: Verify native binaries and delay-load hook
+        run: |
+          bash runtime-repo/scripts/pdf-editor-runtime/verify-native.sh \
+            "${{ matrix.target }}" "viewer/packages/engine/runtime/npm/${{ matrix.target }}/lib"
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: native-payload-${{ matrix.target }}
+          path: viewer/packages/engine/runtime/npm/${{ matrix.target }}/lib/*
+
+  release:
+    name: Assemble and publish immutable release
+    needs: [gate, source-tests, libembedpdf, bindings, napi]
+    if: >-
+      always() && !cancelled() && inputs.publish == true &&
+      needs.gate.result == 'success' &&
+      (needs.source-tests.result == 'success' || needs.source-tests.result == 'skipped') &&
+      needs.libembedpdf.result == 'success' &&
+      needs.bindings.result == 'success' &&
+      needs.napi.result == 'success'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.gate.outputs.sha }}
+
+      - uses: actions/download-artifact@v7
+        with:
+          path: artifacts
+
+      - name: Assemble release assets and manifest
+        shell: bash
+        run: |
+          source_tests="false"
+          if [[ "${{ needs.source-tests.result }}" == "success" ]]; then
+            source_tests="true"
+          fi
+          node scripts/pdf-editor-runtime/assemble-release.mjs \
+            --assemble \
+            --artifacts-dir=artifacts \
+            --out-dir=out/release-assets \
+            --notes-file=/tmp/release-notes.md \
+            --repo="${{ github.repository }}" \
+            --commit="${{ needs.gate.outputs.sha }}" \
+            --branch="pdf-editor/main" \
+            --emsdk-version="$EMSDK_VERSION" \
+            --run-id="${{ github.run_id }}" \
+            --run-url="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
+            --source-tests="$source_tests"
+
+      - name: Publish immutable GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          tag="pdf-editor-runtime-${{ needs.gate.outputs.sha }}"
+          gh release create "$tag" out/release-assets/* \
+            --repo "${{ github.repository }}" \
+            --target "${{ needs.gate.outputs.sha }}" \
+            --title "PDF Editor Runtime ${{ needs.gate.outputs.sha }}" \
+            --notes-file /tmp/release-notes.md
