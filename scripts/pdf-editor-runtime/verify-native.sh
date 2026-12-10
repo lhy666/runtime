@@ -95,16 +95,20 @@ case "$TARGET" in
       WIN_NODE_ADDON="$NODE_ADDON"
     fi
 
-    IMPORTS_OUT="$("$DUMPBIN_UNIX" //imports "$WIN_NODE_ADDON")"
-    echo "$IMPORTS_OUT" | head -n 80
+    TMP_PROBE="$(mktemp -d)"
+    trap 'rm -rf "$TMP_PROBE"' EXIT
+    IMPORTS_FILE="$TMP_PROBE/dumpbin-imports.txt"
+    "$DUMPBIN_UNIX" //imports "$WIN_NODE_ADDON" > "$IMPORTS_FILE"
     node -e "
-      const text = process.argv[1];
+      const fs = require('node:fs');
+      const text = fs.readFileSync(process.argv[1], 'utf8');
       const delayIdx = text.search(/section contains the following delay load imports:/i);
       if (delayIdx < 0) {
         throw new Error('Missing delay load imports section in dumpbin /imports');
       }
       const hardSection = text.slice(0, delayIdx);
       const delaySection = text.slice(delayIdx);
+      console.log(delaySection.split(/\r?\n/).slice(0, 30).join('\n'));
       if (/\bNODE\.EXE\b/i.test(hardSection)) {
         throw new Error('NODE.EXE found in hard import section instead of delay load');
       }
@@ -112,11 +116,9 @@ case "$TARGET" in
         throw new Error('NODE.EXE missing from delay load imports section');
       }
       console.log('win32-x64 dumpbin delay-load check OK');
-    " "$IMPORTS_OUT"
+    " "$IMPORTS_FILE"
 
     NODE_EXE="$(command -v node)"
-    TMP_PROBE="$(mktemp -d)"
-    trap 'rm -rf "$TMP_PROBE"' EXIT
     cp "$NODE_EXE" "$TMP_PROBE/electron-probe.exe"
     PATH="$LIB_ABS:$PATH" "$TMP_PROBE/electron-probe.exe" -e "
       const mod = require(process.argv[1]);
