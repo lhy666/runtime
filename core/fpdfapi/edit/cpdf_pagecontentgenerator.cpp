@@ -494,14 +494,21 @@ void CloneResourcesDictEntries(CPDF_Document* doc,
     return;
   }
 
-  std::set<uint32_t> shared_objects = GetObjectsWithMultipleReferences(doc);
-  if (shared_objects.empty()) {
-    return;
+  // EmbedPDF(baidu-content-cow): in COW mode always clone indirect resource
+  // sub-dictionaries before GenerateContent adds/prunes resource entries.
+  const bool cow_mode = doc->IsContentCowMode();
+  std::set<uint32_t> shared_objects;
+  if (!cow_mode) {
+    shared_objects = GetObjectsWithMultipleReferences(doc);
+    if (shared_objects.empty()) {
+      return;
+    }
   }
 
   // Must modify `resources_dict` after `locker` goes out of scope.
   for (const auto& entry : entries_to_maybe_clone) {
-    if (pdfium::Contains(shared_objects, entry.object->GetObjNum())) {
+    if (cow_mode ||
+        pdfium::Contains(shared_objects, entry.object->GetObjNum())) {
       const uint32_t clone_object_number =
           doc->AddIndirectObject(entry.object->Clone());
       resources_dict->SetNewFor<CPDF_Reference>(entry.key, doc,
@@ -785,7 +792,10 @@ void CPDF_PageContentGenerator::UpdateResourcesDict(bool regenerated_all_streams
   }
 
   // Do not modify shared resource dictionaries. Give this page its own copy.
-  if (IsPageResourceShared(document_, obj_holder_->GetDict(), resources)) {
+  // EmbedPDF(baidu-content-cow): in COW mode also allocate a fresh indirect
+  // /Resources dictionary on the page so pre-edit snapshots remain unchanged.
+  if ((document_->IsContentCowMode() && obj_holder_->IsPage()) ||
+      IsPageResourceShared(document_, obj_holder_->GetDict(), resources)) {
     resources = pdfium::WrapRetain(resources->Clone()->AsMutableDictionary());
     const uint32_t clone_object_number =
         document_->AddIndirectObject(resources);
@@ -1305,9 +1315,12 @@ void CPDF_PageContentGenerator::ProcessForm(fxcrt::ostringstream* buf,
     // placements keep what they draw; this placement then draws the copy.
     RetainPtr<const CPDF_Stream> stream = form_xobject->GetStream();
     CPDF_Document* document = form_xobject->GetDocument();
+    // EmbedPDF(baidu-content-cow): clone dirty Form XObjects copy-on-write
+    // when COW mode is active.
     if (stream && stream->GetObjNum() && document &&
-        pdfium::Contains(GetObjectsWithMultipleReferences(document),
-                         stream->GetObjNum())) {
+        (document->IsContentCowMode() ||
+         pdfium::Contains(GetObjectsWithMultipleReferences(document),
+                          stream->GetObjNum()))) {
       form_xobject->CloneBackingStreamForWrite();
     }
     CPDF_PageContentGenerator form_content_generator(form_xobject);

@@ -15,6 +15,7 @@
 #include "build/build_config.h"
 #include "core/fxcrt/bytestring.h"
 #include "core/fxcrt/cfx_read_only_span_stream.h"
+#include "core/fxcrt/data_vector.h"  // EmbedPDF(baidu-freetype-codecs)
 #include "core/fxcrt/fx_coordinates.h"
 #include "core/fxcrt/observed_ptr.h"
 #include "core/fxcrt/retain_ptr.h"
@@ -131,6 +132,27 @@ class CFX_Face final : public Retainable, public Observable {
                                           int dest_width,
                                           bool is_vertical,
                                           const CFX_SubstFont* subst_font);
+  // EmbedPDF(baidu-freetype-codecs): BGRA bitmap + metrics for a color bitmap
+  // glyph (CBDT/sbix), in pixels at the selected strike size.
+  struct ColorBitmapGlyph {
+    int width = 0;
+    int rows = 0;
+    int left = 0;
+    int top = 0;
+    int ppem = 0;
+    bool premultiplied_bgra = false;
+    DataVector<uint8_t> bgra;
+  };
+
+  // Returns the size of the data, or 0 on failure. Only write into `buffer` if
+  // it is large enough to hold the data.
+  // EmbedPDF(baidu-freetype-codecs): expose SFNT table extraction and color
+  // bitmap helpers publicly for WOFF unpacking and color emoji appearances.
+  size_t GetSfntTable(uint32_t table, pdfium::span<uint8_t> buffer);
+  bool HasColorGlyphs() const;
+  std::optional<ColorBitmapGlyph> LoadColorBitmapGlyph(uint32_t glyph_index,
+                                                         int target_ppem);
+
   // EmbedPDF(fonts): |glyph_index| in font units, unscaled and unhinted, so
   // another program can carry it exactly (cfx_glyphoutline.cpp). nullopt
   // when the glyph doesn't load or isn't an outline.
@@ -227,10 +249,7 @@ class CFX_Face final : public Retainable, public Observable {
   pdfium::span<const FT_CharMap> GetCharMaps() const;
 #endif
 
-  // Returns the size of the data, or 0 on failure. Only write into `buffer` if
-  // it is large enough to hold the data.
-  size_t GetSfntTable(uint32_t table, pdfium::span<uint8_t> buffer);
-
+// EmbedPDF(baidu-freetype-codecs): GetSfntTable moved to public section.
 #if defined(PDF_ENABLE_XFA) || BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_LINUX)
   std::optional<std::array<uint8_t, 2>> GetOs2Panose();
 #endif

@@ -220,16 +220,22 @@ bool DoDocSaveImpl(FPDF_DOCUMENT document,
   // stays on the document so repeated saves use the same requested
   // encryption/removal policy until the caller changes it or closes the
   // document.
+  // EmbedPDF(baidu-layer-security): record force_full_security_rewrite on
+  // encryption changes so prior plaintext/ciphertext is rewritten cleanly.
+  bool force_full_security_rewrite = false;
   if (const CPDF_Document::PendingSecurity* pending =
           doc->GetPendingSecurity()) {
     if (pending->mode == CPDF_Document::PendingSecurityMode::kRemove) {
       flags |= FPDF_REMOVE_SECURITY;
+      force_full_security_rewrite = true;
     } else if (pending->mode == CPDF_Document::PendingSecurityMode::kEncrypt) {
       // SetEncryption sets both:
       // 1. encrypt_dict_ - so /Encrypt reference is written to trailer
       // 2. security_handler_ - so GetCryptoHandler() encrypts streams/strings
       file_maker.SetEncryption(pending->encrypt_dict,
                                pending->security_handler);
+      // EmbedPDF(baidu-layer-security): force full rewrite on encrypt.
+      force_full_security_rewrite = true;
     }
   }
 
@@ -237,7 +243,12 @@ bool DoDocSaveImpl(FPDF_DOCUMENT document,
   Mask<CPDF_Creator::CreateFlags> create_flags =
       Mask<CPDF_Creator::CreateFlags>::FromUnderlyingUnchecked(
           static_cast<uint32_t>(flags));
-  if (skip_if_unchanged) {
+  // EmbedPDF(baidu-layer-security): never leave base plaintext/ciphertext in
+  // an incremental prefix when encryption state has changed.
+  if (force_full_security_rewrite) {
+    create_flags.Clear(CPDF_Creator::CreateFlags::kIncremental);
+    create_flags |= CPDF_Creator::CreateFlags::kNoOriginal;
+  } else if (skip_if_unchanged) {
     create_flags |= CPDF_Creator::CreateFlags::kSkipIfUnchangedSinceLoad;
   }
   bool create_result = file_maker.Create(create_flags, version.value_or(0));

@@ -12,6 +12,7 @@
 #include <set>
 #include <vector>
 
+#include "core/fpdfapi/parser/cpdf_document.h"
 #include "core/fxcrt/retain_ptr.h"
 
 class CPDF_Dictionary;
@@ -78,6 +79,10 @@ struct CPDF_LayerTransaction {
   // EmbedPDF(fonts): the overlay epoch at begin, for the font index to tell
   // what changed outside any transaction.
   uint64_t epoch_at_begin = 0;
+
+  // EmbedPDF(baidu-layer-security): snapshot pending security state on begin
+  // so AbortTransaction rolls back encryption/decryption mutations.
+  std::optional<CPDF_Document::PendingSecurity> pending_security_before;
 
   CPDF_LayerTransactionStats stats;
 };

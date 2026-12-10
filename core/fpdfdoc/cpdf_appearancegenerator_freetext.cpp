@@ -12,35 +12,50 @@
 
 #include <algorithm>
 #include <cmath>
+#include <map>
 #include <optional>
 #include <sstream>
 #include <utility>
 #include <vector>
 
 #include "constants/annotation_common.h"
+#include "constants/annotation_flags.h"
 #include "core/fpdfapi/font/cpdf_font.h"
 #include "core/fpdfapi/page/cpdf_docpagedata.h"
 #include "core/fpdfapi/parser/cpdf_array.h"
 #include "core/fpdfapi/parser/cpdf_dictionary.h"
 #include "core/fpdfapi/parser/cpdf_document.h"
+#include "core/fpdfapi/parser/cpdf_name.h"
+#include "core/fpdfapi/parser/cpdf_number.h"
+#include "core/fpdfapi/parser/cpdf_reference.h"
+#include "core/fpdfapi/parser/cpdf_stream.h"
 #include "core/fpdfapi/parser/cpdf_string.h"
 #include "core/fpdfapi/parser/fpdf_parser_decode.h"
 #include "core/fpdfapi/parser/fpdf_parser_utility.h"
 #include "core/fpdfdoc/cpdf_annot.h"
+#include "core/fpdfdoc/cpdf_annot_border.h"
+#include "core/fpdfdoc/cpdf_annot_rotation.h"
 #include "core/fpdfdoc/cpdf_annotfontmap.h"
 #include "core/fpdfdoc/cpdf_appearancegenerator_internal.h"
 #include "core/fpdfdoc/cpdf_color_utils.h"
 #include "core/fpdfdoc/cpdf_defaultappearance.h"
 #include "core/fpdfdoc/cpdf_documentfonts.h"
+#include "core/fpdfdoc/cpdf_embed_metadata.h"
 #include "core/fpdfdoc/cpdf_interactiveform.h"
 #include "core/fpdfdoc/cpdf_richtext.h"
 #include "core/fpdfdoc/cpdf_richtextlayout.h"
 #include "core/fpdfdoc/cpdf_richtextparser.h"
 #include "core/fxcrt/fx_string_wrappers.h"
 #include "core/fxcrt/fx_system.h"
+#include "core/fxcrt/numerics/safe_conversions.h"
 #include "core/fxcrt/stream_write_utils.h"
 #include "core/fxcrt/utf16.h"
+#include "core/fxge/cfx_face.h"
+#include "core/fxge/cfx_font.h"
 #include "core/fxge/cfx_fontregistry.h"
+#include "core/fxge/cfx_glyphoutline.h"
+#include "hb-ot.h"
+#include "hb.h"
 
 using appearance_generator::APGenerationTarget;
 using appearance_generator::ArrowStyle;
@@ -355,6 +370,41 @@ struct DecorationSegment {
   FX_ARGB color = 0xFF000000;
 };
 
+// EmbedPDF(baidu-annot-appearance): color emoji glyph draw op collected during
+// BT..ET text emission and painted immediately after ET while keeping 3 Tr
+// invisible text for search, selection and copy-paste.
+struct ColrLayerDraw {
+  CFX_GlyphOutline outline;
+  uint8_t r = 0;
+  uint8_t g = 0;
+  uint8_t b = 0;
+  uint8_t a = 255;
+};
+
+struct ColorEmojiOp {
+  enum class Kind : uint8_t { kColr, kBitmap };
+  Kind kind = Kind::kColr;
+  float x = 0;
+  float y = 0;
+  float size = 12;
+  float scale = 1;
+  bool synth_italic = false;
+  uint16_t upem = 1000;
+  std::vector<ColrLayerDraw> layers;
+  CFX_Face::ColorBitmapGlyph bitmap;
+};
+
+constexpr float kSynthItalicShear = 0.212557f;  // tan(12 deg)
+
+// EmbedPDF(baidu-annot-appearance): emit BT..ET followed by COLR/CBDT ops.
+void EmitRichTextBodyWithResources(
+    fxcrt::ostringstream& s,
+    const CPDF_RichTextLayout::Result& layout,
+    CPDF_AnnotFontMap& map,
+    const CFX_FloatRect& area,
+    CPDF_Document* doc,
+    std::map<ByteString, RetainPtr<CPDF_Stream>>* xobjects);
+
 struct RichFreeTextInputs {
   const CPDF_RichTextDocument* document = nullptr;
   CFX_Color da_color;
@@ -484,7 +534,9 @@ PrepareRichFreeTextAPInternal(CPDF_Document* doc,
   if (arranged.has_value()) {
     stream << "/Tx BMC\nq\n";
     WriteRect(stream, text_area) << " re W n\n";
-    EmitRichTextBody(stream, *arranged, map, text_area);
+    // EmbedPDF(baidu-annot-appearance): emit body + bitmap emoji XObjects.
+    EmitRichTextBodyWithResources(stream, *arranged, map, text_area, doc,
+                                  &prepared->xobjects);
     stream << "Q\nEMC\n";
   }
   if (inline_rotation) {
@@ -515,6 +567,16 @@ bool PublishRichFreeTextAPToTarget(
   }
   auto resources_dict = GenerateResourcesDict(
       target->doc, std::move(prepared->graphics_state), std::move(font_dict));
+  // EmbedPDF(baidu-annot-appearance): attach CBDT/sbix bitmap emoji XObjects.
+  if (!prepared->xobjects.empty()) {
+    RetainPtr<CPDF_Dictionary> xobj_dict =
+        target->doc->New<CPDF_Dictionary>();
+    for (const auto& [alias, xobj_stream] : prepared->xobjects) {
+      xobj_dict->SetNewFor<CPDF_Reference>(alias, target->doc,
+                                           xobj_stream->GetObjNum());
+    }
+    resources_dict->SetFor("XObject", std::move(xobj_dict));
+  }
   fxcrt::ostringstream stream;
   stream.write(prepared->content.c_str(), prepared->content.GetLength());
   return GenerateAndSetBoxAPDict(target, annot_dict, &stream,
@@ -553,17 +615,257 @@ bool GenerateRichFreeTextAP(APGenerationTarget* target,
   return PublishRichFreeTextAPToTarget(target, annot_dict, std::move(prepared));
 }
 
+// EmbedPDF(baidu-annot-appearance): inspect a shaped run for COLR/CPAL layers
+// or CBDT/sbix color bitmap strikes when the resolved face carries color tables.
+bool CollectRunColorEmojiOps(
+    const CPDF_AnnotFontMap::RichFace& face,
+    const CPDF_RichTextLayout::GlyphRun& run,
+    bool synth_italic,
+    std::vector<std::optional<ColorEmojiOp>>* out_ops) {
+  out_ops->assign(run.glyphs.size(), std::nullopt);
+  if (!face.program || !face.program->GetFace()) {
+    return false;
+  }
+  CFX_Face* cfx_face = face.program->GetFace().Get();
+  if (!cfx_face->HasColorGlyphs()) {
+    return false;
+  }
+  pdfium::span<const uint8_t> sfnt = cfx_face->GetData();
+  if (sfnt.empty()) {
+    return false;
+  }
+  hb_blob_t* blob = hb_blob_create(
+      reinterpret_cast<const char*>(sfnt.data()),
+      pdfium::checked_cast<unsigned int>(sfnt.size()),
+      HB_MEMORY_MODE_READONLY, nullptr, nullptr);
+  if (!blob) {
+    return false;
+  }
+  hb_face_t* hb_face = hb_face_create(blob, 0);
+  hb_blob_destroy(blob);
+  if (!hb_face) {
+    return false;
+  }
+
+  bool any_color = false;
+  const bool has_colr = hb_ot_color_has_layers(hb_face);
+  std::vector<hb_color_t> palette;
+  if (has_colr && hb_ot_color_has_palettes(hb_face)) {
+    const unsigned int count =
+        hb_ot_color_palette_get_colors(hb_face, 0, 0, nullptr, nullptr);
+    if (count > 0) {
+      palette.resize(count);
+      unsigned int read_count = count;
+      hb_ot_color_palette_get_colors(hb_face, 0, 0, &read_count, palette.data());
+    }
+  }
+
+  const float size = run.style.size;
+  const float scale = run.style.horz_scale > 0 ? run.style.horz_scale : 1.0f;
+  const int target_ppem =
+      std::clamp<int>(static_cast<int>(std::lround(size * 2.0f)), 32, 128);
+  const uint16_t upem = std::max<uint16_t>(1, cfx_face->GetUnitsPerEm());
+
+  for (size_t g = 0; g < run.glyphs.size(); ++g) {
+    const uint32_t gid = run.glyphs[g].gid;
+    if (has_colr) {
+      const unsigned int layer_count =
+          hb_ot_color_glyph_get_layers(hb_face, gid, 0, nullptr, nullptr);
+      if (layer_count > 0) {
+        std::vector<hb_ot_color_layer_t> raw_layers(layer_count);
+        unsigned int count = layer_count;
+        hb_ot_color_glyph_get_layers(hb_face, gid, 0, &count, raw_layers.data());
+        ColorEmojiOp op;
+        op.kind = ColorEmojiOp::Kind::kColr;
+        op.size = size;
+        op.scale = scale;
+        op.synth_italic = synth_italic;
+        op.upem = upem;
+        for (unsigned int l = 0; l < count; ++l) {
+          std::optional<CFX_GlyphOutline> outline =
+              cfx_face->LoadUnscaledGlyphOutline(raw_layers[l].glyph);
+          if (!outline.has_value() || outline->segments.empty()) {
+            continue;
+          }
+          ColrLayerDraw draw;
+          draw.outline = std::move(*outline);
+          const unsigned int cidx = raw_layers[l].color_index;
+          if (cidx == 0xFFFFu || cidx >= palette.size()) {
+            draw.r = FXARGB_R(run.style.color);
+            draw.g = FXARGB_G(run.style.color);
+            draw.b = FXARGB_B(run.style.color);
+            draw.a = 255;
+          } else {
+            const hb_color_t c = palette[cidx];
+            draw.r = hb_color_get_red(c);
+            draw.g = hb_color_get_green(c);
+            draw.b = hb_color_get_blue(c);
+            draw.a = hb_color_get_alpha(c);
+          }
+          op.layers.push_back(std::move(draw));
+        }
+        if (!op.layers.empty()) {
+          (*out_ops)[g] = std::move(op);
+          any_color = true;
+          continue;
+        }
+      }
+    }
+
+    std::optional<CFX_Face::ColorBitmapGlyph> bmp =
+        cfx_face->LoadColorBitmapGlyph(gid, target_ppem);
+    if (bmp.has_value() && bmp->ppem > 0) {
+      ColorEmojiOp op;
+      op.kind = ColorEmojiOp::Kind::kBitmap;
+      op.size = size;
+      op.scale = scale;
+      op.synth_italic = synth_italic;
+      op.bitmap = std::move(*bmp);
+      (*out_ops)[g] = std::move(op);
+      any_color = true;
+    }
+  }
+
+  hb_face_destroy(hb_face);
+  return any_color;
+}
+
+void EmitColorEmojiOps(
+    fxcrt::ostringstream& s,
+    const std::vector<ColorEmojiOp>& ops,
+    CPDF_Document* doc,
+    std::map<ByteString, RetainPtr<CPDF_Stream>>* xobjects) {
+  for (const ColorEmojiOp& op : ops) {
+    if (op.kind == ColorEmojiOp::Kind::kColr) {
+      const float sx = (op.size * op.scale) / static_cast<float>(op.upem);
+      const float sy = op.size / static_cast<float>(op.upem);
+      const float shear = op.synth_italic ? kSynthItalicShear : 0.0f;
+      auto emit_pt = [&](const CFX_PointF& pt) {
+        const float px = op.x + pt.x * sx + pt.y * sy * shear;
+        const float py = op.y + pt.y * sy;
+        RichNum(s, px) << " ";
+        RichNum(s, py);
+      };
+      for (const ColrLayerDraw& layer : op.layers) {
+        if (layer.a == 0 || layer.outline.segments.empty()) {
+          continue;
+        }
+        s << "q\n";
+        RichNum(s, layer.r / 255.0f) << " ";
+        RichNum(s, layer.g / 255.0f) << " ";
+        RichNum(s, layer.b / 255.0f) << " rg\n";
+        for (const CFX_GlyphOutline::Segment& seg : layer.outline.segments) {
+          switch (seg.op) {
+            case CFX_GlyphOutline::Op::kMove:
+              emit_pt(seg.points[0]);
+              s << " m\n";
+              break;
+            case CFX_GlyphOutline::Op::kLine:
+              emit_pt(seg.points[0]);
+              s << " l\n";
+              break;
+            case CFX_GlyphOutline::Op::kCubic:
+              emit_pt(seg.points[0]);
+              s << " ";
+              emit_pt(seg.points[1]);
+              s << " ";
+              emit_pt(seg.points[2]);
+              s << " c\n";
+              break;
+          }
+        }
+        s << "h f\nQ\n";
+      }
+      continue;
+    }
+
+    if (!doc || !xobjects || op.bitmap.width <= 0 || op.bitmap.rows <= 0 ||
+        op.bitmap.ppem <= 0) {
+      continue;
+    }
+    const size_t pixel_count =
+        static_cast<size_t>(op.bitmap.width) * static_cast<size_t>(op.bitmap.rows);
+    if (op.bitmap.bgra.size() < pixel_count * 4u) {
+      continue;
+    }
+    DataVector<uint8_t> rgb(pixel_count * 3u);
+    DataVector<uint8_t> alpha(pixel_count);
+    for (size_t idx = 0; idx < pixel_count; ++idx) {
+      const uint8_t b = op.bitmap.bgra[idx * 4u + 0];
+      const uint8_t g = op.bitmap.bgra[idx * 4u + 1];
+      const uint8_t r = op.bitmap.bgra[idx * 4u + 2];
+      const uint8_t a = op.bitmap.bgra[idx * 4u + 3];
+      alpha[idx] = a;
+      if (a == 0) {
+        rgb[idx * 3u + 0] = 0;
+        rgb[idx * 3u + 1] = 0;
+        rgb[idx * 3u + 2] = 0;
+      } else if (a == 255 || !op.bitmap.premultiplied_bgra) {
+        rgb[idx * 3u + 0] = r;
+        rgb[idx * 3u + 1] = g;
+        rgb[idx * 3u + 2] = b;
+      } else {
+        rgb[idx * 3u + 0] = static_cast<uint8_t>(std::min<int>(255, (r * 255 + a / 2) / a));
+        rgb[idx * 3u + 1] = static_cast<uint8_t>(std::min<int>(255, (g * 255 + a / 2) / a));
+        rgb[idx * 3u + 2] = static_cast<uint8_t>(std::min<int>(255, (b * 255 + a / 2) / a));
+      }
+    }
+    auto smask_dict = pdfium::MakeRetain<CPDF_Dictionary>();
+    smask_dict->SetNewFor<CPDF_Name>("Type", "XObject");
+    smask_dict->SetNewFor<CPDF_Name>("Subtype", "Image");
+    smask_dict->SetNewFor<CPDF_Number>("Width", op.bitmap.width);
+    smask_dict->SetNewFor<CPDF_Number>("Height", op.bitmap.rows);
+    smask_dict->SetNewFor<CPDF_Number>("BitsPerComponent", 8);
+    smask_dict->SetNewFor<CPDF_Name>("ColorSpace", "DeviceGray");
+    auto smask_stream = doc->NewIndirect<CPDF_Stream>(std::move(smask_dict));
+    smask_stream->SetDataAndRemoveFilter(alpha);
+
+    auto img_dict = pdfium::MakeRetain<CPDF_Dictionary>();
+    img_dict->SetNewFor<CPDF_Name>("Type", "XObject");
+    img_dict->SetNewFor<CPDF_Name>("Subtype", "Image");
+    img_dict->SetNewFor<CPDF_Number>("Width", op.bitmap.width);
+    img_dict->SetNewFor<CPDF_Number>("Height", op.bitmap.rows);
+    img_dict->SetNewFor<CPDF_Number>("BitsPerComponent", 8);
+    img_dict->SetNewFor<CPDF_Name>("ColorSpace", "DeviceRGB");
+    img_dict->SetNewFor<CPDF_Reference>("SMask", doc, smask_stream->GetObjNum());
+    auto img_stream = doc->NewIndirect<CPDF_Stream>(std::move(img_dict));
+    img_stream->SetDataAndRemoveFilter(rgb);
+
+    const ByteString alias =
+        ByteString::Format("ImEmoji%zu", xobjects->size() + 1);
+    (*xobjects)[alias] = img_stream;
+
+    const float px_to_pt = op.size / static_cast<float>(op.bitmap.ppem);
+    const float draw_w = op.bitmap.width * px_to_pt * op.scale;
+    const float draw_h = op.bitmap.rows * px_to_pt;
+    const float local_y = (op.bitmap.top - op.bitmap.rows) * px_to_pt;
+    const float shear = op.synth_italic ? kSynthItalicShear : 0.0f;
+    const float draw_x =
+        op.x + op.bitmap.left * px_to_pt * op.scale + local_y * shear;
+    const float draw_y = op.y + local_y;
+    s << "q\n";
+    RichNum(s, draw_w) << " 0 ";
+    RichNum(s, draw_h * shear) << " ";
+    RichNum(s, draw_h) << " ";
+    RichNum(s, draw_x) << " ";
+    RichNum(s, draw_y) << " cm\n/" << alias << " Do\nQ\n";
+  }
+}
+
 // The runs of |layout|, inside a text object: relative Td per string, state
 // operators only when they change, ActualText around runs whose glyphs do
 // not spell their text. A FreeText writes a string per word in its runs'
 // colours, as Acrobat does, and collects its decorations; a form field
 // writes a string per run in the colour set before it, as form fillers do.
+// EmbedPDF(baidu-annot-appearance): support synthetic bold (2 Tr),
+// synthetic italic (Tm shear), and color emoji (3 Tr + vector/bitmap post-ET).
 void EmitTextRuns(fxcrt::ostringstream& s,
                   const CPDF_RichTextLayout::Result& layout,
                   CPDF_AnnotFontMap& map,
                   const CFX_FloatRect& area,
                   bool field,
-                  std::vector<DecorationSegment>* decorations) {
+                  std::vector<DecorationSegment>* decorations,
+                  std::vector<ColorEmojiOp>* emoji_ops) {
   using GlyphRun = CPDF_RichTextLayout::GlyphRun;
   using ShapedGlyph = CPDF_RichTextLayout::ShapedGlyph;
 
@@ -573,7 +875,12 @@ void EmitTextRuns(fxcrt::ostringstream& s,
   float cur_tc = 0;
   float cur_ts = 0;
   float cur_tz = 100;
-  CFX_PointF origin(0, 0);  // the last Td, in the form's space
+  // EmbedPDF(baidu-annot-appearance): track synthetic bold/italic/color state.
+  int cur_tr = 0;
+  std::optional<FX_ARGB> cur_stroke_color;
+  float cur_stroke_w = -1;
+  bool cur_skewed = false;
+  CFX_PointF origin(0, 0);  // the last Td/Tm, in the form's space
 
   for (const CPDF_RichTextLayout::Line& line : layout.lines) {
     const float baseline = area.top - line.baseline_y;
@@ -582,9 +889,20 @@ void EmitTextRuns(fxcrt::ostringstream& s,
         continue;
       }
       const CPDF_AnnotFontMap::RichFace face = map.GetRichFace(run.font_entry);
+      // EmbedPDF(baidu-annot-appearance): inspect resolved face style vs wanted.
+      const CPDF_AnnotFontMap::EntryFacts entry_facts =
+          map.DescribeEntry(run.font_entry);
       const bool simple = face.pdf_font != nullptr;
       const float size = run.style.size;
       const float scale = run.style.horz_scale > 0 ? run.style.horz_scale : 1;
+      const bool synth_bold =
+          run.style.weight >= 600 && entry_facts.weight < 600;
+      const bool synth_italic = run.style.italic && !entry_facts.italic;
+
+      std::vector<std::optional<ColorEmojiOp>> glyph_emojis;
+      if (emoji_ops) {
+        CollectRunColorEmojiOps(face, run, synth_italic, &glyph_emojis);
+      }
 
       if (run.font_entry != cur_entry || size != cur_size) {
         s << "/" << map.GetPDFFontAlias(run.font_entry) << " ";
@@ -637,6 +955,10 @@ void EmitTextRuns(fxcrt::ostringstream& s,
                 : (face.program ? face.program->GetGlyphWidth(glyph.gid) : 0);
         return (width * size / 1000.0f + run.style.letter_spacing) * scale;
       };
+      // EmbedPDF(baidu-annot-appearance): split color emoji pieces to 3 Tr.
+      auto is_color_glyph = [&](size_t idx) {
+        return idx < glyph_emojis.size() && glyph_emojis[idx].has_value();
+      };
 
       // Words: a space ends the word it follows, as in Acrobat's streams;
       // a field's run is one string. Run positions are relative to the text
@@ -654,25 +976,71 @@ void EmitTextRuns(fxcrt::ostringstream& s,
             break;
           }
         }
-        // Marks with a vertical offset get their own Td.
+        // Marks with a vertical offset or color emoji switches get their own piece.
         size_t k = i;
         while (k < j) {
           size_t m = k;
           const bool lifted = run.glyphs[m].y_offset != 0;
+          const bool piece_is_color = is_color_glyph(m);
           if (lifted) {
             m = k + 1;
           } else {
-            while (m < j && run.glyphs[m].y_offset == 0) {
+            while (m < j && run.glyphs[m].y_offset == 0 &&
+                   is_color_glyph(m) == piece_is_color) {
               ++m;
             }
           }
-          // Pen to the start of this piece, relative to the previous Td.
+
+          // EmbedPDF(baidu-annot-appearance): switch Tr for synthetic bold (2)
+          // and color emoji (3) vs normal fill (0).
+          const int target_tr = piece_is_color ? 3 : (synth_bold ? 2 : 0);
+          if (target_tr != cur_tr) {
+            s << target_tr << " Tr\n";
+            cur_tr = target_tr;
+          }
+          if (target_tr == 2) {
+            if (!cur_stroke_color.has_value() ||
+                *cur_stroke_color != run.style.color) {
+              s << RichColorOperator(run.style.color, /*fill=*/false);
+              cur_stroke_color = run.style.color;
+            }
+            const float sw = std::max(0.01f, 0.03f * size);
+            if (cur_stroke_w < 0) {
+              s << "1 j\n";
+            }
+            if (std::fabs(sw - cur_stroke_w) > 0.0005f) {
+              RichNum(s, sw) << " w\n";
+              cur_stroke_w = sw;
+            }
+          }
+
+          // Pen to the start of this piece, updating Tm when synthetic italic
+          // skew enters/exits or relative Td otherwise.
           const float piece_x = x + (lifted ? run.glyphs[k].x_offset : 0);
           const float piece_y =
               baseline + (lifted ? run.glyphs[k].y_offset : 0);
-          RichNum(s, piece_x - origin.x) << " ";
-          RichNum(s, piece_y - origin.y) << " Td\n";
+          if (cur_skewed != synth_italic) {
+            s << "1 0 " << (synth_italic ? "0.212557" : "0") << " 1 ";
+            RichNum(s, piece_x) << " ";
+            RichNum(s, piece_y) << " Tm\n";
+            cur_skewed = synth_italic;
+          } else {
+            RichNum(s, piece_x - origin.x) << " ";
+            RichNum(s, piece_y - origin.y) << " Td\n";
+          }
           origin = CFX_PointF(piece_x, piece_y);
+
+          // EmbedPDF(baidu-annot-appearance): collect color emoji post-ET draw.
+          if (piece_is_color && emoji_ops) {
+            float gx = x;
+            for (size_t g = k; g < m; ++g) {
+              ColorEmojiOp op = std::move(*glyph_emojis[g]);
+              op.x = gx + run.glyphs[g].x_offset;
+              op.y = baseline + run.rise + run.glyphs[g].y_offset;
+              emoji_ops->push_back(std::move(op));
+              gx += run.glyphs[g].x_advance;
+            }
+          }
 
           // Glyph string with TJ adjustments where the shaped advance or a
           // horizontal offset departs from the font's width.
@@ -791,18 +1159,22 @@ void EmitTextRuns(fxcrt::ostringstream& s,
   }
 }
 
-}  // namespace
-
-namespace appearance_generator {
-
-void EmitRichTextBody(fxcrt::ostringstream& s,
-                      const CPDF_RichTextLayout::Result& layout,
-                      CPDF_AnnotFontMap& map,
-                      const CFX_FloatRect& area) {
+// EmbedPDF(baidu-annot-appearance): emit BT..ET followed by COLR/CBDT ops.
+void EmitRichTextBodyWithResources(
+    fxcrt::ostringstream& s,
+    const CPDF_RichTextLayout::Result& layout,
+    CPDF_AnnotFontMap& map,
+    const CFX_FloatRect& area,
+    CPDF_Document* doc,
+    std::map<ByteString, RetainPtr<CPDF_Stream>>* xobjects) {
   std::vector<DecorationSegment> decorations;
+  std::vector<ColorEmojiOp> emoji_ops;
   s << "BT\n";
-  EmitTextRuns(s, layout, map, area, /*field=*/false, &decorations);
+  EmitTextRuns(s, layout, map, area, /*field=*/false, &decorations, &emoji_ops);
   s << "ET\n";
+  if (!emoji_ops.empty()) {
+    EmitColorEmojiOps(s, emoji_ops, doc, xobjects);
+  }
   std::optional<FX_ARGB> stroke_color;
   for (const DecorationSegment& segment : decorations) {
     if (segment.x1 - segment.x0 <= 0) {
@@ -820,11 +1192,26 @@ void EmitRichTextBody(fxcrt::ostringstream& s,
   }
 }
 
+}  // namespace
+
+namespace appearance_generator {
+
+// EmbedPDF(baidu-annot-appearance): delegate public body helpers with emoji.
+void EmitRichTextBody(fxcrt::ostringstream& s,
+                      const CPDF_RichTextLayout::Result& layout,
+                      CPDF_AnnotFontMap& map,
+                      const CFX_FloatRect& area) {
+  EmitRichTextBodyWithResources(s, layout, map, area, /*doc=*/nullptr,
+                                /*xobjects=*/nullptr);
+}
+
 void EmitFieldTextBody(fxcrt::ostringstream& s,
                        const CPDF_RichTextLayout::Result& layout,
                        CPDF_AnnotFontMap& map,
                        const CFX_FloatRect& plate) {
-  EmitTextRuns(s, layout, map, plate, /*field=*/true, /*decorations=*/nullptr);
+  // EmbedPDF(baidu-annot-appearance): forward to EmitTextRuns without emoji.
+  EmitTextRuns(s, layout, map, plate, /*field=*/true, /*decorations=*/nullptr,
+               /*emoji_ops=*/nullptr);
 }
 
 bool GenerateFreeTextAP(APGenerationTarget* target,
@@ -1124,6 +1511,220 @@ bool CPDF_AppearanceGenerator::PublishRichFreeTextAP(
     CPDF_Dictionary* annot_dict,
     std::unique_ptr<PreparedRichFreeTextAP> prepared) {
   if (!doc || !annot_dict) {
+    return false;
+  }
+  APGenerationTarget target{doc, annot_dict};
+  return PublishRichFreeTextAPToTarget(&target, annot_dict,
+                                       std::move(prepared));
+}
+
+// static
+// EmbedPDF(baidu-annot-appearance): generate FreeText appearance and
+// optionally adjust box height in a single C++ pass without temp PDFs.
+bool CPDF_AppearanceGenerator::GenerateFreeTextAPAndFit(
+    CPDF_Document* doc,
+    CPDF_Dictionary* annot_dict,
+    bool fit_height,
+    float trim_floor_height,
+    float* out_height) {
+  if (!doc || !annot_dict) {
+    return false;
+  }
+  const CPDF_Dictionary* root_dict = doc->GetRoot();
+  if (!root_dict) {
+    return false;
+  }
+  RetainPtr<const CPDF_Dictionary> form_dict = root_dict->GetDictFor("AcroForm");
+  RetainPtr<CPDF_Dictionary> ephemeral_form_dict;
+  if (!form_dict) {
+    form_dict = CPDF_InteractiveForm::InitAcroFormDict(doc);
+    CHECK(form_dict);
+  }
+  std::optional<appearance_generator::DefaultAppearanceInfo> da_info =
+      appearance_generator::GetDefaultAppearanceInfo(annot_dict, form_dict.Get());
+  if (!da_info.has_value()) {
+    return false;
+  }
+  RetainPtr<const CPDF_Dictionary> dr_dict = form_dict->GetDictFor("DR");
+  RetainPtr<const CPDF_Dictionary> dr_font_dict =
+      dr_dict ? dr_dict->GetDictFor("Font") : nullptr;
+  if (!ValidateFontResourceDict(dr_font_dict.Get())) {
+    return false;
+  }
+  const ByteString& font_name = da_info->font_name;
+  const appearance_generator::DaFontResolution da_font =
+      appearance_generator::ResolveDaFontForPersistentTarget(
+          doc, const_cast<CPDF_Dictionary*>(dr_font_dict.Get()), font_name);
+  RetainPtr<CPDF_Font> default_font =
+      da_font.font_dict
+          ? CPDF_DocPageData::FromDocument(doc)->GetFont(da_font.font_dict)
+          : nullptr;
+  if (!default_font &&
+      da_font.registered_font_id == CFX_FontRegistry::kInvalidFontId &&
+      !da_font.document_program) {
+    return false;
+  }
+
+  const ByteString blend_name = appearance_generator::BlendModeToPDFName(
+      appearance_generator::DefaultBlendModeFor(CPDF_Annot::Subtype::FREETEXT));
+  const CPDF_RichTextDocument rich_doc =
+      CPDF_RichTextParser::FromAnnotation(annot_dict, form_dict.Get(), doc);
+
+  auto update_box_height_top_left = [&](float next_width, float next_height) {
+    const std::optional<fpdfdoc::AnnotRotation> rot =
+        fpdfdoc::GetRecordedAnnotRotation(annot_dict);
+    if (rot.has_value()) {
+      CFX_FloatRect old_box = rot->box;
+      old_box.Normalize();
+      const CFX_Matrix old_rot =
+          fpdfdoc::TurnAbout(fpdfdoc::BoxCenter(old_box), rot->degrees);
+      const CFX_PointF old_tl =
+          old_rot.Transform(CFX_PointF(old_box.left, old_box.top));
+      CFX_FloatRect cand(old_box.left, old_box.top - next_height,
+                         old_box.left + next_width, old_box.top);
+      const CFX_Matrix cand_rot =
+          fpdfdoc::TurnAbout(fpdfdoc::BoxCenter(cand), rot->degrees);
+      const CFX_PointF cand_tl =
+          cand_rot.Transform(CFX_PointF(cand.left, cand.top));
+      const float dx = old_tl.x - cand_tl.x;
+      const float dy = old_tl.y - cand_tl.y;
+      CFX_FloatRect shifted(cand.left + dx, cand.bottom + dy, cand.right + dx,
+                            cand.top + dy);
+      fpdfdoc::SetEmbedMetadataRect(annot_dict, "UnrotatedRect", shifted);
+      CFX_FloatRect aabb =
+          fpdfdoc::TurnAbout(fpdfdoc::BoxCenter(shifted), rot->degrees)
+              .TransformRect(shifted);
+      aabb.Normalize();
+      annot_dict->SetRectFor(pdfium::annotation::kRect, aabb);
+      return;
+    }
+    CFX_FloatRect rect = annot_dict->GetRectFor(pdfium::annotation::kRect);
+    rect.Normalize();
+    rect.right = rect.left + next_width;
+    rect.bottom = rect.top - next_height;
+    annot_dict->SetRectFor(pdfium::annotation::kRect, rect);
+  };
+
+  const uint32_t flags = annot_dict->GetIntegerFor(pdfium::annotation::kF);
+  const ByteString nm = annot_dict->GetByteStringFor("NM");
+  const ByteString subj = annot_dict->GetByteStringFor("Subj");
+  const bool is_internal =
+      nm.First(11) == "pdf-editor:" || subj.First(11) == "pdf-editor:";
+  const bool can_fit =
+      fit_height && !annot_dict->KeyExist("CL") && !is_internal &&
+      (flags & pdfium::annotation_flags::kLocked) == 0 &&
+      (flags & pdfium::annotation_flags::kNoZoom) == 0;
+
+  // EmbedPDF(baidu-annot-appearance): align min-size floors and /RD inset with fitFreeTextBoxHeight.
+  if (can_fit) {
+    const float border_w = appearance_generator::GetBorderWidth(annot_dict);
+    const float inset = FreeTextPlateInset(border_w);
+    float rd_bottom = 0.0f;
+    if (RetainPtr<const CPDF_Array> rd = annot_dict->GetArrayFor("RD");
+        rd && rd->size() == 4) {
+      rd_bottom = std::max(0.0f, rd->GetFloatAt(1));
+    }
+    const float effective_inset = rd_bottom + inset;
+    const float font_size =
+        da_info->font_size > 0 ? da_info->font_size : 12.0f;
+    const float min_width =
+        std::max(24.0f, std::ceil(font_size * 1.2f + 2.0f * effective_inset + 4.0f));
+    const float min_height =
+        std::max(18.0f, std::ceil(font_size * 1.2f + 2.0f * effective_inset + 2.0f));
+
+    const appearance_generator::ShapeRotationInfo rot_info =
+        appearance_generator::GetShapeRotationInfo(annot_dict);
+    CFX_FloatRect box = rot_info.bbox;
+    box.Normalize();
+    float target_w = std::max(box.Width(), min_width);
+    float target_h = std::max(box.Height(), min_height);
+    if (target_w > box.Width() + 1e-3f || target_h > box.Height() + 1e-3f) {
+      update_box_height_top_left(target_w, target_h);
+    }
+
+    const CFX_FloatRect area(
+        0, 0, std::max(0.0f, target_w - 2 * inset),
+        std::max(10000.0f, target_h - 2 * inset));
+    CPDF_AnnotFontMap measure_map(
+        doc, default_font, font_name, /*allow_registered_fallbacks=*/true,
+        da_font.registered_font_id, /*install_dr_entry=*/false,
+        CPDF_AnnotFontMap::Owner::kAnnotation);
+    da_font.ApplyTo(&measure_map);
+    if (rich_doc.source == CPDF_RichTextDocument::Source::kContents &&
+        measure_map.HasDefaultFont() && !measure_map.DefaultFontIsStandard()) {
+      const CPDF_RichTextStyle& body = rich_doc.body;
+      measure_map.PinRichFace(
+          body.family, body.weight, body.italic,
+          measure_map.GetDefaultAppearanceEntry() >= 0
+              ? measure_map.GetDefaultAppearanceEntry()
+              : 0);
+    }
+    CPDF_RichTextLayout::Options options;
+    options.typographic_features = doc->GetTypographicFeaturesEnabled();
+    CPDF_RichTextLayout layout(&measure_map, options);
+    const CPDF_RichTextLayout::Result measured =
+        layout.Arrange(rich_doc, area, CPDF_Annot::VerticalAlignment::kTop);
+
+    // EmbedPDF(baidu-annot-appearance): only grow when glyphs exist; trim to floor if requested.
+    bool has_glyphs = false;
+    for (const auto& line : measured.lines) {
+      for (const auto& run : line.runs) {
+        if (!run.glyphs.empty()) {
+          has_glyphs = true;
+          break;
+        }
+      }
+      if (has_glyphs) {
+        break;
+      }
+    }
+
+    constexpr float kOverflowTol = 0.5f;
+    constexpr float kSafetyMargin = 1.0f;
+    if (!has_glyphs) {
+      if (trim_floor_height >= 0.0f) {
+        const float floor_h = std::max(min_height, trim_floor_height);
+        if (target_h - floor_h > kOverflowTol) {
+          target_h = floor_h;
+          update_box_height_top_left(target_w, target_h);
+        }
+      }
+    } else {
+      const float needed_h =
+          std::max(min_height, measured.content_height + 2.0f * effective_inset);
+      if (needed_h > target_h + kOverflowTol) {
+        target_h = std::ceil(needed_h + kSafetyMargin);
+        update_box_height_top_left(target_w, target_h);
+      } else if (trim_floor_height >= 0.0f) {
+        const float floor_h = std::max(min_height, trim_floor_height);
+        const float desired_h =
+            std::max(floor_h, std::ceil(needed_h + kSafetyMargin));
+        if (target_h - desired_h > kOverflowTol) {
+          target_h = desired_h;
+          update_box_height_top_left(target_w, target_h);
+        }
+      }
+    }
+    if (out_height) {
+      *out_height = target_h;
+    }
+  } else if (out_height) {
+    CFX_FloatRect box = appearance_generator::GetShapeRotationInfo(annot_dict).bbox;
+    box.Normalize();
+    *out_height = box.Height();
+  }
+
+  RichFreeTextInputs in;
+  in.document = &rich_doc;
+  in.da_color = da_info->text_color;
+  in.default_font = std::move(default_font);
+  in.font_name = font_name;
+  in.registered_font_id = da_font.registered_font_id;
+  in.da_font = da_font;
+  in.persistent = true;
+  std::unique_ptr<PreparedRichFreeTextAP> prepared =
+      PrepareRichFreeTextAPInternal(doc, annot_dict, blend_name, std::move(in));
+  if (!prepared) {
     return false;
   }
   APGenerationTarget target{doc, annot_dict};

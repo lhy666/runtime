@@ -18,7 +18,10 @@
 
 #include "core/fpdfapi/edit/cpdf_font_util.h"
 #include "core/fpdfapi/font/cpdf_font.h"
+#include "core/fpdfapi/page/cpdf_form.h"
+#include "core/fpdfapi/page/cpdf_formobject.h"
 #include "core/fpdfapi/page/cpdf_page.h"
+#include "core/fpdfapi/page/cpdf_pageobjectholder.h"
 #include "core/fpdfapi/page/cpdf_textobject.h"
 #include "core/fpdfapi/parser/cpdf_array.h"
 #include "core/fpdfapi/parser/cpdf_dictionary.h"
@@ -38,6 +41,7 @@
 #include "core/fxcrt/fx_string.h"
 #include "core/fxcrt/retain_ptr.h"
 #include "core/fxcrt/span.h"
+#include "core/fxcrt/utf16.h"
 #include "core/fxcrt/widestring.h"
 #include "core/fxge/cfx_face.h"
 #include "core/fxge/cfx_font.h"
@@ -256,7 +260,34 @@ void CPDF_FontSubsetter::CollectSubsetCandidates(
 void CPDF_FontSubsetter::CollectSubsetCandidatesFromPage(
     CPDF_Page* page,
     pdfium::span<const uint32_t> new_obj_nums) {
-  for (const auto& page_obj : *page) {
+  // EmbedPDF(baidu-fontsubsetter-forms): traverse page and nested Form XObjects.
+  std::set<const CPDF_Stream*> visited_forms;
+  CollectSubsetCandidatesFromHolder(page, new_obj_nums, &visited_forms);
+}
+
+// EmbedPDF(baidu-fontsubsetter-forms): recursive holder walk so fonts used
+// exclusively inside Form XObjects are retained and subsetted properly.
+void CPDF_FontSubsetter::CollectSubsetCandidatesFromHolder(
+    CPDF_PageObjectHolder* holder,
+    pdfium::span<const uint32_t> new_obj_nums,
+    std::set<const CPDF_Stream*>* visited_forms) {
+  if (!holder) {
+    return;
+  }
+  for (const auto& page_obj : *holder) {
+    if (const CPDF_FormObject* form_obj = page_obj->AsForm()) {
+      CPDF_Form* form = const_cast<CPDF_Form*>(form_obj->form());
+      RetainPtr<const CPDF_Stream> form_stream =
+          form ? form->GetStream() : nullptr;
+      if (form && form_stream && visited_forms->insert(form_stream.Get()).second) {
+        if (form->GetParseState() !=
+            CPDF_PageObjectHolder::ParseState::kParsed) {
+          form->ParseContent();
+        }
+        CollectSubsetCandidatesFromHolder(form, new_obj_nums, visited_forms);
+      }
+      continue;
+    }
     const CPDF_TextObject* text = page_obj->AsText();
     if (!text) {
       continue;
@@ -331,10 +362,16 @@ void CPDF_FontSubsetter::AddUsedText(const CPDF_TextObject* text,
       }
     }
 
+    // EmbedPDF(baidu-fontsubsetter-forms): preserve supplementary-plane Unicode
+    // scalar values by decoding UTF-16 surrogate pairs before storing.
     WideString unicode = font->UnicodeFromCharCode(char_code);
     if (!unicode.IsEmpty()) {
-      candidate.char_code_to_unicode.emplace(
-          char_code, static_cast<uint32_t>(unicode.Front()));
+      uint32_t scalar = static_cast<uint32_t>(unicode.Front());
+      if (unicode.GetLength() >= 2 && pdfium::IsHighSurrogate(unicode[0]) &&
+          pdfium::IsLowSurrogate(unicode[1])) {
+        scalar = pdfium::SurrogatePair(unicode[0], unicode[1]).ToCodePoint();
+      }
+      candidate.char_code_to_unicode.emplace(char_code, scalar);
     }
   }
 }

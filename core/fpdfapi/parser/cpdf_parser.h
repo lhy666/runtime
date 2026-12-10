@@ -131,6 +131,9 @@ class CPDF_Parser {
   // EmbedPDF(layer-open): a layer reads the base file's bytes before its
   // delta.
   RetainPtr<IFX_SeekableReadStream> GetFileAccess() const;
+  // EmbedPDF(baidu-range-nonpoison): expose read validator for non-poisoning
+  // incremental Range error resets.
+  RetainPtr<CPDF_ReadValidator> GetReadValidator() const;
   uint32_t GetFirstPageNo() const;
   const CPDF_LinearizedHeader* GetLinearizedHeader() const {
     return linearized_.get();

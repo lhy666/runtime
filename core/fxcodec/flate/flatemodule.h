@@ -63,13 +63,67 @@ class FlateUncompressor {
   size_t cur_filled_ = 0;
   std::vector<DataVector<uint8_t>> result_tmp_bufs_;
   bool inflated_ = false;
-  // Joining the buffers: the output's size, the next buffer, and the output.
-  uint32_t dest_size_ = 0;
+  // Joins the buffers into one, up to `max_bytes` at a time, freeing each once
+  // it is copied.
+  // EmbedPDF(baidu-flate-64bit): use size_t to avoid 1 GiB/4 GiB truncation.
+  size_t dest_size_ = 0;
+  size_t total_out_ = 0;
   size_t next_buf_ = 0;
   // How much of the output came from the buffers before `next_buf_`.
   size_t joined_before_next_ = 0;
   DataVector<uint8_t> result_;
   bool done_ = false;
+};
+
+// EmbedPDF(baidu-flate-64bit): O(1)-memory incremental zlib deflater & inflater
+// for streaming embedded attachments in 64 KiB chunks.
+class StreamingFlateDeflater {
+ public:
+  explicit StreamingFlateDeflater(int level = -1);
+  ~StreamingFlateDeflater();
+
+  StreamingFlateDeflater(const StreamingFlateDeflater&) = delete;
+  StreamingFlateDeflater& operator=(const StreamingFlateDeflater&) = delete;
+
+  bool IsValid() const { return valid_; }
+  bool DeflateChunk(pdfium::span<const uint8_t> input,
+                    const std::function<bool(pdfium::span<const uint8_t>)>& sink);
+  bool Finish(const std::function<bool(pdfium::span<const uint8_t>)>& sink);
+
+ private:
+  struct DeflateDeleter {
+    void operator()(z_stream_s* context) const;
+  };
+  std::unique_ptr<z_stream_s, DeflateDeleter> context_;
+  bool valid_ = false;
+  bool finished_ = false;
+};
+
+class StreamingFlateInflater {
+ public:
+  using RawReadFn = std::function<size_t(pdfium::span<uint8_t>)>;
+
+  explicit StreamingFlateInflater(RawReadFn raw_reader);
+  ~StreamingFlateInflater();
+
+  StreamingFlateInflater(const StreamingFlateInflater&) = delete;
+  StreamingFlateInflater& operator=(const StreamingFlateInflater&) = delete;
+
+  bool IsValid() const { return valid_; }
+  bool ReadChunk(pdfium::span<uint8_t> out_buf,
+                 size_t* out_read,
+                 bool* out_eof);
+
+ private:
+  struct InflateDeleter {
+    void operator()(z_stream_s* context) const;
+  };
+  std::unique_ptr<z_stream_s, InflateDeleter> context_;
+  RawReadFn raw_reader_;
+  DataVector<uint8_t> in_buf_;
+  bool valid_ = false;
+  bool stream_ended_ = false;
+  bool input_eof_ = false;
 };
 
 class FlateModule {

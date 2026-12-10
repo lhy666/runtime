@@ -13,6 +13,16 @@
 #include "public/epdf_action.h"
 #include "public/epdf_annot.h"
 #include "public/epdf_attachment.h"
+#include "public/epdf_baidu_annot.h"
+#include "public/epdf_baidu_attachment.h"
+#include "public/epdf_baidu_decorations.h"
+#include "public/epdf_baidu_edit.h"
+#include "public/epdf_baidu_font.h"
+#include "public/epdf_baidu_image.h"
+#include "public/epdf_baidu_ppo.h"
+#include "public/epdf_baidu_range.h"
+#include "public/epdf_baidu_search.h"
+#include "public/epdf_baidu_security.h"
 #include "public/epdf_capture.h"
 #include "public/epdf_catalog.h"
 #include "public/epdf_digest.h"
@@ -225,6 +235,81 @@ int CheckEmbedPDFCApi(void) {
   CHK(EPDFAttachment_SetSubtype);
   CHK(EPDFDoc_GetAttachmentIndexByKey);
   CHK(EPDFDoc_GetAttachmentKey);
+
+  // epdf_baidu_annot.h
+  CHK(EPDFBaidu_AnnotGetBinaryStreamMetaToOwnedBuffer);
+  CHK(EPDFBaidu_AnnotSetBinaryStreamMeta);
+  CHK(EPDFBaidu_AnnotSetOpacity);
+  CHK(EPDFBaidu_FreeTextGenerateAndFit);
+  CHK(EPDFBaidu_RedactGenerateAppearance);
+
+  // epdf_baidu_attachment.h
+  CHK(EPDFBaidu_AttachmentAbortWrite);
+  CHK(EPDFBaidu_AttachmentBeginWrite);
+  CHK(EPDFBaidu_AttachmentCloseReader);
+  CHK(EPDFBaidu_AttachmentFinishWrite);
+  CHK(EPDFBaidu_AttachmentGetSize64);
+  CHK(EPDFBaidu_AttachmentOpenReader);
+  CHK(EPDFBaidu_AttachmentReadChunk);
+  CHK(EPDFBaidu_AttachmentWriteChunk);
+
+  // epdf_baidu_decorations.h
+  CHK(EPDFBaidu_OCGEnsure);
+  CHK(EPDFBaidu_OCGListToOwnedBuffer);
+  CHK(EPDFBaidu_OCGSetVisible);
+  CHK(EPDFBaidu_PageListDecorationsShallowToOwnedBuffer);
+  CHK(EPDFBaidu_PageListDecorationsToOwnedBuffer);
+  CHK(EPDFBaidu_PageRemoveDecorations);
+  CHK(EPDFBaidu_PageSetDecorations);
+
+  // epdf_baidu_edit.h
+  CHK(EPDFBaidu_FontCanEncodeText);
+  CHK(EPDFBaidu_FontGetCharProgramOutlineToOwnedBuffer);
+  CHK(EPDFBaidu_FontHasGlyph);
+  CHK(EPDFBaidu_FontIsType3EmptyGlyph);
+  CHK(EPDFBaidu_FormObjInsertObjectAtIndex);
+  CHK(EPDFBaidu_FormObjMarkDirty);
+  CHK(EPDFBaidu_PageObjCopyClipPath);
+  CHK(EPDFBaidu_RegisteredFontGetGlyphOutlineToOwnedBuffer);
+  CHK(EPDFBaidu_TextObjClone);
+  CHK(EPDFBaidu_TextObjGetSpacing);
+  CHK(EPDFBaidu_TextObjSetSpacing);
+
+  // epdf_baidu_font.h
+  CHK(EPDFBaidu_FontHasColorGlyphs);
+  CHK(EPDFBaidu_FontRegisterMemCollection64);
+
+  // epdf_baidu_image.h
+  CHK(EPDFBaidu_AnnotApplyVectorImageEdit);
+  CHK(EPDFBaidu_AnnotExtractVectorImageOriginalPngToOwnedBuffer);
+  CHK(EPDFBaidu_AnnotGetVectorImageEditToOwnedBuffer);
+  CHK(EPDFBaidu_AnnotResetVectorImageEdit);
+  CHK(EPDFBaidu_ImageObjExtractPngToOwnedBuffer);
+  CHK(EPDFBaidu_ImageObjExtractRgbaToOwnedBuffer);
+
+  // epdf_baidu_ppo.h
+  CHK(EPDFBaidu_CreateBlankPdfWithPage);
+  CHK(EPDFBaidu_DocumentSetContentCowMode);
+  CHK(EPDFBaidu_ImportPagesDetached);
+  CHK(EPDFBaidu_PageGenerateContentCow);
+  CHK(EPDFBaidu_PagesExportRawToOwnedBuffer);
+  CHK(EPDFBaidu_PagesImportRaw);
+
+  // epdf_baidu_range.h
+  CHK(EPDFBaidu_DocumentResetReadErrors);
+  CHK(EPDFBaidu_ProbeSignatureFieldsShallowToOwnedBuffer);
+  CHK(EPDFBaidu_RangeProberAdvanceToOwnedBuffer);
+  CHK(EPDFBaidu_RangeProberCreate);
+  CHK(EPDFBaidu_RangeProberDestroy);
+
+  // epdf_baidu_search.h
+  CHK(EPDFBaidu_SearchPageToOwnedBuffer);
+  CHK(EPDFBaidu_TextGetPageGeometry);
+
+  // epdf_baidu_security.h
+  CHK(EPDFBaidu_ClearPendingEncryption);
+  CHK(EPDFBaidu_GetEffectiveSecurityInfoToOwnedBuffer);
+  CHK(EPDFBaidu_SetEncryptionEx);
 
   // epdf_capture.h
   CHK(EPDFAttachment_ExportCanonicalToOwnedBuffer);

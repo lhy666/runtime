@@ -1286,6 +1286,12 @@ RetainPtr<IFX_SeekableReadStream> CPDF_Parser::GetFileAccess() const {
   return syntax_ ? syntax_->GetFileAccess() : nullptr;
 }
 
+// EmbedPDF(baidu-range-nonpoison): expose read validator for non-poisoning
+// incremental Range error resets.
+RetainPtr<CPDF_ReadValidator> CPDF_Parser::GetReadValidator() const {
+  return syntax_ ? syntax_->GetValidator() : nullptr;
+}
+
 uint32_t CPDF_Parser::GetFirstPageNo() const {
   return linearized_ ? linearized_->GetFirstPageNo() : 0;
 }

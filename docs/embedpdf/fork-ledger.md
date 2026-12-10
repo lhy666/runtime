@@ -647,3 +647,73 @@ goes in our `public/epdf_<name>.h`, never in upstream's header. The implementati
 **Where.** Anywhere.
 **Guarded by.** The test added with the fix.
 **When upstream touches this.** If upstream fixed the same bug, take their fix and drop ours.
+
+### baidu-freetype-codecs
+**Rule.** Enable FreeType `ZLIB` (WOFF1), `BROTLI` (WOFF2), `PNG` + `EMBEDDED_BITMAPS` (CBDT/sbix color emoji) and expose `CFX_Face` SFNT/color/outline helpers for `CFX_FontRegistry` and `CPDF_AppearanceGenerator`.
+**Why.** Lets PDFium decode WOFF1, WOFF2, TTC/OTC collections, and color bitmap glyphs natively in WASM without `woff2.wasm` or JS font conversion.
+**Where.** `third_party/freetype/include/freetype-custom-config/ftoption.h`, `third_party/BUILD.gn`, `core/fxge/cfx_face.{h,cpp}`, `core/fxge/cfx_fontregistry.{h,cpp}`.
+**Guarded by.** Host C++ tests and SDK real-font integration tests.
+**When upstream touches this.** Keep the `ftoption.h` defines, `fx_freetype` deps, and `CFX_Face` / `CFX_FontRegistry` helpers.
+
+### baidu-annot-appearance
+**Rule.** Generate proportional descender-clearing markup APs, synthetic bold/italic + COLR/CBDT color emoji FreeText APs, centered/fitted redaction `/OverlayText`, and nested Form blend-mode inspection directly in PDFium.
+**Why.** Eliminates temporary JS multi-document PDF appearance hacks and live-page redaction stamping.
+**Where.** `core/fpdfdoc/cpdf_appearancegenerator_freetext.cpp`, `cpdf_appearancegenerator_markup.cpp`, `cpdf_appearancegenerator_redaction.cpp`, `fpdfsdk/epdf_annot.cpp`, `fpdfsdk/epdf_baidu_annot.cpp`.
+**Guarded by.** SDK annotation and redaction integration tests.
+**When upstream touches this.** Preserve synthetic bold/italic, color emoji, markup envelope math, and redaction centering hooks.
+
+### baidu-page-decorations
+**Rule.** Expose native `/Root /OCProperties` OCG layer controls and ISO 32000-1 §14.8.2.2 `/Artifact` + Form XObject `/PieceInfo /ADBE_CompoundType` page decoration authoring/listing/removal (Watermark, HeaderFooter, PageNumber, Background).
+**Why.** Moves watermark/header-footer/page-number/CropBox background out of `/Annots` and ephemeral JS state into standard shared vector/image PDF page content with Acrobat/WPS decoration detection and removal.
+**Where.** `public/epdf_baidu_decorations.h`, `fpdfsdk/epdf_baidu_decorations.cpp`, `fpdfsdk/epdf_baidu_json.h`.
+**Guarded by.** Engine page-background tests and SDK watermark/header-footer/page-number integration tests.
+**When upstream touches this.** Isolated in Baidu extension files; preserve `CPDF_DocumentViewScope` read guards and COW page resource/content updates.
+
+### baidu-flate-64bit
+**Rule.** Avoid clamping decoded byte counts in `FlateOutput` and `FlateUncompressor` via `FlateGetPossiblyTruncatedTotalOut` (1 GiB ceiling); compute chunk produced bytes directly from `dest_span.size() - context->avail_out` and widen `FlateUncompressor::dest_size_` to `size_t`.
+**Why.** Above 1 GiB `post_pos - pre_pos` underflowed to `0`, silently zero-filling decoded stream chunks in `FlateDecodeToSink` and `FlateUncompressor`.
+**Where.** `core/fxcodec/flate/flatemodule.{h,cpp}`, `public/epdf_baidu_attachment.h`, `fpdfsdk/epdf_baidu_attachment.cpp`.
+**Guarded by.** Streaming attachment tests (`EPDFBaidu_Attachment*`) and `ATTACHMENT_LIMITS` 2 GiB tests.
+**When upstream touches this.** Keep `size_t` byte tracking and direct `avail_out` delta in `FlateOutput`.
+
+### baidu-content-cow
+**Rule.** Add `CPDF_Document::IsContentCowMode()` / `SetContentCowMode(bool)` so `CPDF_PageContentManager` and `CPDF_PageContentGenerator` always copy indirect `/Contents` arrays, content streams, `/Resources`, and dirty Form XObject streams copy-on-write instead of mutating in place.
+**Why.** Eliminates `/EPDFEditKeep` dictionary workarounds and enables pixel-exact Undo/Redo on pages with indirect `/Contents` arrays or nested Form XObjects.
+**Where.** `core/fpdfapi/parser/cpdf_document.h`, `core/fpdfapi/edit/cpdf_pagecontentmanager.cpp`, `core/fpdfapi/edit/cpdf_pagecontentgenerator.cpp`, `public/epdf_baidu_ppo.h`, `fpdfsdk/epdf_baidu_ppo.cpp`.
+**Guarded by.** `pageContentCaptures` tests and indirect `/Contents` array Undo/Redo tests.
+**When upstream touches this.** Preserve `IsContentCowMode()` checks alongside `objects_with_multi_refs_` and `IsPageResourceShared`.
+
+### baidu-ppo-detached
+**Rule.** Export pages in two passes inside `CPDF_PageExporter::ExportPages` (map all page object numbers first, then retarget references), and expose `EPDFBaidu_ImportPagesDetached` which materializes non-memory streams, scrubs cross-document `CPDF_Reference`s, deduplicates immutable streams by SHA-256, and migrates `/Outlines`, `/Names /Dests`, and `/OCProperties` while stripping stale `/StructParent*` keys.
+**Why.** Fixes lost forward cross-page `/Link` `/Dest` references and eliminates `PagesInserter` `retainUntilClose` source-document pinning and redundant JS merge re-serialization.
+**Where.** `core/fpdfapi/edit/cpdf_pageexporter.cpp`, `fpdfsdk/epdf_ppo_internal.h`, `fpdfsdk/epdf_ppo.cpp`, `public/epdf_baidu_ppo.h`, `fpdfsdk/epdf_baidu_ppo.cpp`.
+**Guarded by.** Wave 3 PPO detached import, forward cross-page link, outline/dest/OCG preservation, and multi-page capture dedup tests.
+**When upstream touches this.** Preserve the 2-pass loop in `CPDF_PageExporter::ExportPages`.
+
+### baidu-fontsubsetter-forms
+**Rule.** Recurse into `CPDF_FormObject` trees (with a stream-pointer cycle guard) in `CPDF_FontSubsetter::CollectSubsetCandidatesFromHolder` and decode UTF-16 surrogate pairs in `CPDF_FontSubsetter::AddUsedText` when populating `char_code_to_unicode`.
+**Why.** Prevents subsetted fonts used only inside Form XObjects from losing glyphs on save and prevents supplementary-plane Unicode characters (e.g. CJK Ext-B, emoji) from being truncated in `/ToUnicode`.
+**Where.** `core/fpdfapi/edit/cpdf_fontsubsetter.h`, `core/fpdfapi/edit/cpdf_fontsubsetter.cpp`.
+**Guarded by.** Wave 4 font subsetter nested Form XObject and supplementary-plane `/ToUnicode` tests.
+**When upstream touches this.** Keep recursive `CPDF_FormObject` candidate collection and `SurrogatePair` decoding.
+
+### baidu-layer-security
+**Rule.** Snapshot and restore `CPDF_Document::PendingSecurity` inside `CPDF_LayerTransaction` / `CPDF_LayerDocument`, and force `CPDF_Creator::CreateFlags::kNoOriginal` (`FPDF_NO_INCREMENTAL`) in `fpdf_save.cpp` whenever `PendingSecurityMode` is non-none.
+**Why.** Makes document encryption/decryption edits transactional across `AbortTransaction` / Undo and guarantees plaintext objects in the base prefix are never left behind by an incremental save.
+**Where.** `core/fpdfapi/parser/cpdf_layer_transaction.h`, `core/fpdfapi/parser/cpdf_layer_document.cpp`, `fpdfsdk/fpdf_save.cpp`, `public/epdf_baidu_security.h`, `fpdfsdk/epdf_baidu_security.cpp`.
+**Guarded by.** Wave 4 transactional encryption rollback and full-rewrite ciphertext verification tests.
+**When upstream touches this.** Preserve `pending_security_before` rollback and full-save enforcement on pending security changes.
+
+### baidu-range-nonpoison
+**Rule.** Expose `CPDF_Parser::GetReadValidator()` so a single stateful `CPDF_DataAvail` / `CPDF_Document` Range prober and signature field pre-scanner can clear transient `CPDF_ReadValidator` unavailable-data flags between incremental chunk arrivals instead of tearing down and re-creating `FPDFAvail` / `FPDF_LoadCustomDocument` instances per HTTP Range round.
+**Why.** Prevents Range miss flags from poisoning subsequent probing rounds and eliminates repeated xref/Catalog re-parsing across incremental Range fetches.
+**Where.** `core/fpdfapi/parser/cpdf_parser.{h,cpp}`, `public/epdf_baidu_range.h`, `fpdfsdk/epdf_baidu_range.cpp`.
+**Guarded by.** Wave 5 non-poisoning Range prober and shallow signature field probe tests.
+**When upstream touches this.** Preserve `CPDF_Parser::GetReadValidator()`.
+
+### baidu-icu-search
+**Rule.** Implement Unicode folding (`SEARCH_FOLD_VERSION = 2` parity with NFD/compatibility decomposition, ignorables, case, diacritic, width, and whitespace rules) and `icu::RegexPattern` full-text search in `core/fxcrt`, plus `EPDFBaidu_TextGetPageGeometry` effective font-size scaling in `fpdfsdk`.
+**Why.** Moves per-page corpus folding and regex/literal search from JS allocations into native PDFium ICU execution and returns CTM-scaled font sizes directly without breaking `EPDFText_GetPageGeometry`.
+**Where.** `core/fxcrt/BUILD.gn`, `core/fxcrt/epdf_baidu_icu_search.{h,cpp}`, `public/epdf_baidu_search.h`, `fpdfsdk/epdf_baidu_search.cpp`.
+**Guarded by.** Wave 5 ICU full-text/regex search and effective font-size geometry tests.
+**When upstream touches this.** Keep `EPDFBaidu_TextGetPageGeometry` additive (never altering `EPDFText_GetPageGeometry`) and keep `//third_party/icu:icui18n` linked cleanly under WASM stub data.

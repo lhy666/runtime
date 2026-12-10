@@ -185,6 +185,7 @@ if (pdf_enable_freetype && pdf_bundle_freetype) {
       "//third_party/freetype/src/src/cff/cff.c",
       "//third_party/freetype/src/src/cff/cffobjs.h",
       "//third_party/freetype/src/src/cid/type1cid.c",
+      "//third_party/freetype/src/src/gzip/ftgzip.c",
       "//third_party/freetype/src/src/psaux/psaux.c",
       "//third_party/freetype/src/src/pshinter/pshinter.c",
       "//third_party/freetype/src/src/psnames/psmodule.c",
@@ -199,6 +200,10 @@ if (pdf_enable_freetype && pdf_bundle_freetype) {
         "//third_party/freetype/src/include/freetype/ftsynth.h",
         "//third_party/freetype/src/src/base/fttype1.c",
       ]
+    }
+    deps = [ "//third_party/brotli:dec" ]
+    if (!pdf_enable_rust_png) {
+      deps += [ ":png" ]
     }
   }
 }

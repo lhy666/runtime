@@ -281,6 +281,11 @@ class CPDF_Document : public Observable,
   const PendingSecurity* GetPendingSecurity() const;
   void ClearPendingSecurity();
 
+  // EmbedPDF(baidu-content-cow): force copy-on-write for page content,
+  // resources, and dirty forms so edits never mutate shared or prior snapshots.
+  bool IsContentCowMode() const { return content_cow_mode_; }
+  void SetContentCowMode(bool enabled) { content_cow_mode_ = enabled; }
+
   // EmbedPDF(layer-seam): only a layer promotes objects.
   // Returns whether `objnum` has been promoted from its base storage into a
   // document overlay. Always false for ordinary documents.
@@ -479,6 +484,8 @@ class CPDF_Document : public Observable,
   FontEmbeddingPolicy font_embedding_policy_ =
       FontEmbeddingPolicy::kDefault;  // EmbedPDF(fonts): see above.
   bool typographic_features_ = false;  // EmbedPDF(rich-text): see above.
+  // EmbedPDF(baidu-content-cow): document-level COW mode toggle.
+  bool content_cow_mode_ = false;
 
   // EmbedPDF(signatures): destroyed before everything declared above it (the
   // parser included), after the extension and the stock font clearer.

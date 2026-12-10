@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "core/fdrm/fx_crypt_sha.h"
+#include "core/fxcrt/cfx_read_only_span_stream.h"
 #include "core/fxcrt/data_vector.h"
 #include "core/fxcrt/epdf_tls.h"
 #include "core/fxcrt/fx_codepage.h"
@@ -44,6 +45,8 @@ struct RegisteredFont {
   bool editing_authorized = true;
   bool no_subsetting = false;
   bool instanced = false;
+  // EmbedPDF(baidu-freetype-codecs): record color tables (COLR/CBDT/sbix).
+  bool has_color_glyphs = false;
   DataVector<uint8_t> source_hash;
 };
 
@@ -333,13 +336,120 @@ std::vector<CFX_CodePointRange> CollectCoverage(CFX_Font* font) {
   return face->GetMappedCodePointRanges(pdfium::kMaximumSupplementaryCodePoint);
 }
 
+// EmbedPDF(baidu-freetype-codecs): unpack WOFF1/WOFF2 streams via FreeType
+// and extract standalone SFNT faces from 'ttcf' collections via HarfBuzz so
+// every registered font stays a clean single-face TrueType/OpenType SFNT.
+uint32_t ReadFontTag(pdfium::span<const uint8_t> data) {
+  if (data.size() < 4) {
+    return 0;
+  }
+  return (static_cast<uint32_t>(data[0]) << 24) |
+         (static_cast<uint32_t>(data[1]) << 16) |
+         (static_cast<uint32_t>(data[2]) << 8) |
+         static_cast<uint32_t>(data[3]);
+}
+
+bool UnpackWoffContainer(pdfium::span<const uint8_t> data,
+                         uint32_t face_index,
+                         DataVector<uint8_t>* out_sfnt) {
+  auto stream = pdfium::MakeRetain<CFX_ReadOnlySpanStream>(data);
+  auto font = std::make_unique<CFX_Font>();
+  if (!font->LoadFaceFromSpanStream(stream, static_cast<int>(face_index),
+                                    /*object_tag=*/0) ||
+      !font->GetFace()) {
+    return false;
+  }
+  const size_t sfnt_len = font->GetFace()->GetSfntTable(0, {});
+  if (sfnt_len == 0) {
+    return false;
+  }
+  DataVector<uint8_t> sfnt(sfnt_len);
+  if (font->GetFace()->GetSfntTable(0, sfnt) != sfnt_len) {
+    return false;
+  }
+  *out_sfnt = std::move(sfnt);
+  return true;
+}
+
+bool ExtractCollectionFace(pdfium::span<const uint8_t> data,
+                           uint32_t face_index,
+                           DataVector<uint8_t>* out_sfnt) {
+  hb_blob_t* blob = hb_blob_create(
+      reinterpret_cast<const char*>(data.data()),
+      pdfium::checked_cast<unsigned int>(data.size()),
+      HB_MEMORY_MODE_READONLY, nullptr, nullptr);
+  if (!blob) {
+    return false;
+  }
+  const unsigned int face_count = hb_face_count(blob);
+  if (face_index >= face_count) {
+    hb_blob_destroy(blob);
+    return false;
+  }
+  hb_face_t* face = hb_face_create(blob, face_index);
+  hb_blob_destroy(blob);
+  if (!face) {
+    return false;
+  }
+  hb_subset_input_t* input = hb_subset_input_create_or_fail();
+  if (!input) {
+    hb_face_destroy(face);
+    return false;
+  }
+  hb_subset_input_keep_everything(input);
+  hb_face_t* extracted = hb_subset_or_fail(face, input);
+  hb_subset_input_destroy(input);
+  hb_face_destroy(face);
+  if (!extracted) {
+    return false;
+  }
+  hb_blob_t* out_blob = hb_face_reference_blob(extracted);
+  hb_face_destroy(extracted);
+  if (!out_blob) {
+    return false;
+  }
+  unsigned int length = 0;
+  const char* bytes = hb_blob_get_data(out_blob, &length);
+  bool ok = false;
+  if (bytes && length > 0) {
+    out_sfnt->assign(bytes, UNSAFE_BUFFERS(bytes + length));
+    ok = true;
+  }
+  hb_blob_destroy(out_blob);
+  return ok;
+}
+
+bool DetectColorTables(const CFX_Font& font, pdfium::span<const uint8_t> data) {
+  if (font.GetFace() && font.GetFace()->HasColorGlyphs()) {
+    return true;
+  }
+  hb_blob_t* blob = hb_blob_create(
+      reinterpret_cast<const char*>(data.data()),
+      pdfium::checked_cast<unsigned int>(data.size()),
+      HB_MEMORY_MODE_READONLY, nullptr, nullptr);
+  if (!blob) {
+    return false;
+  }
+  hb_face_t* face = hb_face_create(blob, 0);
+  hb_blob_destroy(blob);
+  if (!face) {
+    return false;
+  }
+  const bool has_color = hb_ot_color_has_layers(face) ||
+                         hb_ot_color_has_png(face);
+  hb_face_destroy(face);
+  return has_color;
+}
+
+// EmbedPDF(baidu-freetype-codecs): accept face_index for WOFF2/TTC extraction.
 CFX_FontRegistry::FontId RegisterLoadedFontSource(
     const ByteString& family_name,
     int weight,
     int italic,
     pdfium::span<const uint8_t> data,
     DataVector<uint8_t> memory_data,
-    RetainPtr<IFX_SeekableReadStream> stream) {
+    RetainPtr<IFX_SeekableReadStream> stream,
+    uint32_t face_index) {
   if (data.empty()) {
     return CFX_FontRegistry::kInvalidFontId;
   }
@@ -347,6 +457,33 @@ CFX_FontRegistry::FontId RegisterLoadedFontSource(
   RegistryState* registry = GetRegistry();
   if (registry->next_font_id ==
       std::numeric_limits<CFX_FontRegistry::FontId>::max()) {
+    return CFX_FontRegistry::kInvalidFontId;
+  }
+
+  // EmbedPDF(baidu-freetype-codecs): decode WOFF1/WOFF2 and 'ttcf' collections.
+  constexpr uint32_t kTagWoff = 0x774F4646u;   // 'wOFF'
+  constexpr uint32_t kTagWoff2 = 0x774F4632u;  // 'wOF2'
+  constexpr uint32_t kTagTtcf = 0x74746366u;   // 'ttcf'
+  const uint32_t initial_tag = ReadFontTag(data);
+  if (initial_tag == kTagWoff || initial_tag == kTagWoff2) {
+    DataVector<uint8_t> unpacked;
+    if (!UnpackWoffContainer(data, face_index, &unpacked)) {
+      return CFX_FontRegistry::kInvalidFontId;
+    }
+    memory_data = std::move(unpacked);
+    data = memory_data;
+    stream.Reset();
+  }
+  const uint32_t post_woff_tag = ReadFontTag(data);
+  if (post_woff_tag == kTagTtcf) {
+    DataVector<uint8_t> extracted;
+    if (!ExtractCollectionFace(data, face_index, &extracted)) {
+      return CFX_FontRegistry::kInvalidFontId;
+    }
+    memory_data = std::move(extracted);
+    data = memory_data;
+    stream.Reset();
+  } else if (face_index > 0 && initial_tag != kTagWoff2) {
     return CFX_FontRegistry::kInvalidFontId;
   }
 
@@ -408,6 +545,8 @@ CFX_FontRegistry::FontId RegisterLoadedFontSource(
       permission != CFX_FontRegistry::EmbeddingPermission::kPreviewAndPrint;
   registered_font->no_subsetting = (fs_type & kFsTypeNoSubsetting) != 0;
   registered_font->instanced = instanced;
+  // EmbedPDF(baidu-freetype-codecs): cache color table flag at registration.
+  registered_font->has_color_glyphs = DetectColorTables(*font, data);
   registered_font->source_hash = CryptSha256Generate(data);
   // /BaseFont is the program's own PostScript name (ISO 32000-2 9.6.3,
   // 9.7.4), never the family it is registered under, so two weights of one
@@ -473,19 +612,32 @@ CFX_FontRegistry::ProgramFormat CFX_FontRegistry::DetectProgramFormat(
 }
 
 // static
+// EmbedPDF(baidu-freetype-codecs): forward RegisterMemoryFont to face 0.
 CFX_FontRegistry::FontId CFX_FontRegistry::RegisterMemoryFont(
     const ByteString& family_name,
     int weight,
     int italic,
     pdfium::span<const uint8_t> data) {
+  return RegisterMemoryFontCollection(family_name, weight, italic, data,
+                                      /*face_index=*/0);
+}
+
+// static
+CFX_FontRegistry::FontId CFX_FontRegistry::RegisterMemoryFontCollection(
+    const ByteString& family_name,
+    int weight,
+    int italic,
+    pdfium::span<const uint8_t> data,
+    uint32_t face_index) {
   if (data.empty()) {
     return kInvalidFontId;
   }
 
   DataVector<uint8_t> memory_data(data.begin(), data.end());
   pdfium::span<const uint8_t> font_data(memory_data);
+  // EmbedPDF(baidu-freetype-codecs): forward face_index into collection loader.
   return RegisterLoadedFontSource(family_name, weight, italic, font_data,
-                                  std::move(memory_data), nullptr);
+                                  std::move(memory_data), nullptr, face_index);
 }
 
 // static
@@ -495,8 +647,10 @@ CFX_FontRegistry::FontId CFX_FontRegistry::RegisterFont(
     int italic,
     RetainPtr<IFX_SeekableReadStream> stream) {
   DataVector<uint8_t> data = ReadStreamToData(stream.Get());
+  // EmbedPDF(baidu-freetype-codecs): stream registrations use face_index 0.
   return RegisterLoadedFontSource(family_name, weight, italic,
-                                  pdfium::span(data), {}, std::move(stream));
+                                  pdfium::span(data), {}, std::move(stream),
+                                  /*face_index=*/0);
 }
 
 // static
@@ -782,6 +936,13 @@ std::unique_ptr<CFX_Font> CFX_FontRegistry::CreateFont(FontId font_id) {
 
   DataVector<uint8_t> data = ReadStreamToData(registered_font->stream.Get());
   return LoadFont(pdfium::span(data));
+}
+
+// static
+// EmbedPDF(baidu-freetype-codecs): expose cached color-glyph capability.
+bool CFX_FontRegistry::HasColorGlyphs(FontId font_id) {
+  RegisteredFont* font = GetRegisteredFont(font_id);
+  return font && font->has_color_glyphs;
 }
 
 // static

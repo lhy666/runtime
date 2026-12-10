@@ -2269,3 +2269,95 @@ uint32_t CFX_Face::GetFontStyle() {
 }
 #endif  // defined(PDF_ENABLE_XFA) || BUILDFLAG(IS_ANDROID) ||
         // BUILDFLAG(IS_LINUX)
+
+// EmbedPDF(baidu-freetype-codecs): detect color font tables (COLR/CPAL/CBDT/sbix)
+// and load FT_PIXEL_MODE_BGRA bitmaps at the closest strike size.
+bool CFX_Face::HasColorGlyphs() const {
+#if defined(PDF_ENABLE_FREETYPE)
+  const FT_FaceRec* rec = GetRec();
+  return rec && FT_HAS_COLOR(rec);
+#else
+  return false;
+#endif
+}
+
+std::optional<CFX_Face::ColorBitmapGlyph> CFX_Face::LoadColorBitmapGlyph(
+    uint32_t glyph_index,
+    int target_ppem) {
+#if defined(PDF_ENABLE_FREETYPE)
+  FT_FaceRec* rec = GetRec();
+  if (!rec || !FT_HAS_COLOR(rec) || target_ppem <= 0) {
+    return std::nullopt;
+  }
+  int selected_ppem = target_ppem;
+  if (rec->num_fixed_sizes > 0 && rec->available_sizes) {
+    int best_index = -1;
+    int best_ppem = 0;
+    for (int i = 0; i < rec->num_fixed_sizes; ++i) {
+      // FT_Bitmap_Size::y_ppem is 26.6 fixed point in FreeType.
+      const int ppem = std::max(1, static_cast<int>(rec->available_sizes[i].y_ppem >> 6));
+      if (best_index < 0) {
+        best_index = i;
+        best_ppem = ppem;
+        continue;
+      }
+      const bool cur_ge = best_ppem >= target_ppem;
+      const bool cand_ge = ppem >= target_ppem;
+      if (cand_ge && (!cur_ge || ppem < best_ppem)) {
+        best_index = i;
+        best_ppem = ppem;
+      } else if (!cur_ge && ppem > best_ppem) {
+        best_index = i;
+        best_ppem = ppem;
+      }
+    }
+    if (best_index < 0 || FT_Select_Size(rec, best_index) != 0) {
+      return std::nullopt;
+    }
+    selected_ppem = best_ppem;
+  } else {
+    if (FT_Set_Pixel_Sizes(rec, 0, static_cast<FT_UInt>(target_ppem)) != 0) {
+      return std::nullopt;
+    }
+  }
+  if (FT_Load_Glyph(rec, glyph_index, FT_LOAD_COLOR) != 0) {
+    return std::nullopt;
+  }
+  if (rec->glyph->format != FT_GLYPH_FORMAT_BITMAP &&
+      FT_Render_Glyph(rec->glyph, FT_RENDER_MODE_NORMAL) != 0) {
+    return std::nullopt;
+  }
+  const FT_Bitmap& ft_bitmap = rec->glyph->bitmap;
+  if (ft_bitmap.pixel_mode != FT_PIXEL_MODE_BGRA || ft_bitmap.width == 0 ||
+      ft_bitmap.rows == 0 || !ft_bitmap.buffer) {
+    return std::nullopt;
+  }
+  if (ft_bitmap.width > kMaxGlyphDimension ||
+      ft_bitmap.rows > kMaxGlyphDimension) {
+    return std::nullopt;
+  }
+  ColorBitmapGlyph result;
+  result.width = static_cast<int>(ft_bitmap.width);
+  result.rows = static_cast<int>(ft_bitmap.rows);
+  result.left = rec->glyph->bitmap_left;
+  result.top = rec->glyph->bitmap_top;
+  result.ppem = selected_ppem;
+  result.premultiplied_bgra = true;
+  const size_t row_bytes = static_cast<size_t>(result.width) * 4u;
+  result.bgra.resize(row_bytes * static_cast<size_t>(result.rows));
+  const int pitch = ft_bitmap.pitch;
+  for (int row = 0; row < result.rows; ++row) {
+    const uint8_t* src_row =
+        pitch >= 0 ? UNSAFE_BUFFERS(ft_bitmap.buffer + static_cast<size_t>(row) * pitch)
+                   : UNSAFE_BUFFERS(ft_bitmap.buffer +
+                                    static_cast<size_t>(result.rows - 1 - row) *
+                                        static_cast<size_t>(-pitch));
+    uint8_t* dst_row = UNSAFE_BUFFERS(result.bgra.data() + static_cast<size_t>(row) * row_bytes);
+    // SAFETY: FreeType guarantees each row has at least `width * 4` BGRA bytes.
+    UNSAFE_BUFFERS(memcpy(dst_row, src_row, row_bytes));
+  }
+  return result;
+#else
+  return std::nullopt;
+#endif
+}

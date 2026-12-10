@@ -13,6 +13,7 @@
 #ifndef CORE_FPDFDOC_CPDF_APPEARANCEGENERATOR_H_
 #define CORE_FPDFDOC_CPDF_APPEARANCEGENERATOR_H_
 
+#include <map>
 #include <memory>
 #include <optional>
 
@@ -166,6 +167,9 @@ class CPDF_AppearanceGenerator {
     RetainPtr<CPDF_Dictionary> graphics_state;  // direct
     CFX_Matrix matrix;       // puts the form on the page; identity upright
     CFX_FloatRect footprint;  // what it's drawn about, in the form's space
+    // EmbedPDF(baidu-annot-appearance): color bitmap emoji Image XObjects
+    // created during text emission, attached to Form /Resources /XObject.
+    std::map<ByteString, RetainPtr<CPDF_Stream>> xobjects;
     ByteString da_alias;  // the /DR key the DA string should name
     float body_size = 0;  // the size laid out with (auto size resolved)
     bool degraded = false;
@@ -186,6 +190,15 @@ class CPDF_AppearanceGenerator {
       CPDF_Document* doc,
       CPDF_Dictionary* annot_dict,
       std::unique_ptr<PreparedRichFreeTextAP> prepared);
+
+  // EmbedPDF(baidu-annot-appearance): single-pass FreeText appearance +
+  // optional top-left-anchored box height fitting, returning false on invalid
+  // input or writing the resulting upright box height into |out_height|.
+  static bool GenerateFreeTextAPAndFit(CPDF_Document* doc,
+                                         CPDF_Dictionary* annot_dict,
+                                         bool fit_height,
+                                         float trim_floor_height,
+                                         float* out_height);
 
   CPDF_AppearanceGenerator() = delete;
   CPDF_AppearanceGenerator(const CPDF_AppearanceGenerator&) = delete;

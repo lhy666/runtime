@@ -56,13 +56,7 @@ namespace fxcodec {
 
 namespace {
 
-static constexpr uint32_t kMaxTotalOutSize = 1024 * 1024 * 1024;  // 1 GiB
-
-uint32_t FlateGetPossiblyTruncatedTotalOut(z_stream* context) {
-  return std::min(pdfium::saturated_cast<uint32_t>(context->total_out),
-                  kMaxTotalOutSize);
-}
-
+// EmbedPDF(baidu-flate-64bit): remove 1 GiB FlateGetPossiblyTruncatedTotalOut cap.
 uint32_t FlateGetPossiblyTruncatedTotalIn(z_stream* context) {
   return pdfium::saturated_cast<uint32_t>(context->total_in);
 }
@@ -94,14 +88,15 @@ void FlateInput(z_stream* context, pdfium::span<const uint8_t> src_buf) {
 }
 
 bool FlateOutput(z_stream* context, pdfium::span<uint8_t> dest_span) {
+  // EmbedPDF(baidu-flate-64bit): compute produced bytes directly from
+  // avail_out so streams >= 1 GiB do not clamp to zero and zero-fill chunks.
   context->next_out = dest_span.data();
-  context->avail_out = pdfium::checked_cast<uint32_t>(dest_span.size());
-  uint32_t pre_pos = FlateGetPossiblyTruncatedTotalOut(context);
+  const uint32_t want = pdfium::checked_cast<uint32_t>(dest_span.size());
+  context->avail_out = want;
   bool ret = inflate(static_cast<z_stream*>(context), Z_SYNC_FLUSH) == Z_OK;
 
-  uint32_t post_pos = FlateGetPossiblyTruncatedTotalOut(context);
-  CHECK_GE(post_pos, pre_pos);
-  std::ranges::fill(dest_span.subspan(post_pos - pre_pos), 0);
+  const size_t produced = static_cast<size_t>(want - context->avail_out);
+  std::ranges::fill(dest_span.subspan(produced), 0);
 
   return ret;
 }
@@ -589,15 +584,17 @@ void FlateUncompressor::Inflate(size_t max_bytes) {
   const bool ret = FlateOutput(
       context_.get(), pdfium::span(cur_buf_).subspan(cur_filled_, piece));
   const uint32_t avail_buf_size = FlateGetAvailOut(context_.get());
-  cur_filled_ += piece - avail_buf_size;
+  const size_t step_produced = piece - avail_buf_size;
+  cur_filled_ += step_produced;
+  // EmbedPDF(baidu-flate-64bit): accumulate exact size_t total without 1 GiB clamp.
+  FX_SAFE_SIZE_T safe_total = total_out_;
+  safe_total += step_produced;
+  total_out_ = safe_total.ValueOrDie();
   if (!ret || avail_buf_size != 0) {
     last_buf_size_ = pdfium::checked_cast<uint32_t>(cur_filled_);
     result_tmp_bufs_.push_back(std::move(cur_buf_));
     inflated_ = true;
-    // The TotalOut size returned from the library may not be big enough to
-    // handle the content the library returns. We can only handle items
-    // up to 4GB in size.
-    dest_size_ = FlateGetPossiblyTruncatedTotalOut(context_.get());
+    dest_size_ = total_out_;
     if (result_tmp_bufs_.size() == 1) {
       CHECK_LE(dest_size_, buf_size_);
       result_ = std::move(result_tmp_bufs_.front());
@@ -765,6 +762,166 @@ DataVector<uint8_t> FlateModule::Encode(pdfium::span<const uint8_t> src_span,
   size_t compressed_size = FlateCompress(src_span, dest_buf, level);
   dest_buf.resize(compressed_size);
   return dest_buf;
+}
+
+// EmbedPDF(baidu-flate-64bit): O(1)-memory incremental deflater and inflater.
+void StreamingFlateDeflater::DeflateDeleter::operator()(
+    z_stream_s* context) const {
+  if (context) {
+    deflateEnd(context);
+    FX_Free(context);
+  }
+}
+
+StreamingFlateDeflater::StreamingFlateDeflater(int level) {
+  z_stream* p = FX_Alloc(z_stream, 1);
+  p->zalloc = my_alloc_func;
+  p->zfree = my_free_func;
+  if (deflateInit(p, level) != Z_OK) {
+    FX_Free(p);
+    return;
+  }
+  context_.reset(p);
+  valid_ = true;
+}
+
+StreamingFlateDeflater::~StreamingFlateDeflater() = default;
+
+bool StreamingFlateDeflater::DeflateChunk(
+    pdfium::span<const uint8_t> input,
+    const std::function<bool(pdfium::span<const uint8_t>)>& sink) {
+  if (!valid_ || finished_ || !sink) {
+    return false;
+  }
+  if (input.empty()) {
+    return true;
+  }
+  DataVector<uint8_t> out_buf(65536);
+  context_->next_in = const_cast<uint8_t*>(input.data());
+  context_->avail_in = pdfium::checked_cast<uint32_t>(input.size());
+  while (context_->avail_in > 0) {
+    context_->next_out = out_buf.data();
+    context_->avail_out = pdfium::checked_cast<uint32_t>(out_buf.size());
+    const int rc = deflate(context_.get(), Z_NO_FLUSH);
+    if (rc == Z_STREAM_ERROR) {
+      return false;
+    }
+    const size_t produced = out_buf.size() - context_->avail_out;
+    if (produced > 0 && !sink(pdfium::span(out_buf).first(produced))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool StreamingFlateDeflater::Finish(
+    const std::function<bool(pdfium::span<const uint8_t>)>& sink) {
+  if (!valid_ || finished_ || !sink) {
+    return false;
+  }
+  DataVector<uint8_t> out_buf(65536);
+  context_->next_in = nullptr;
+  context_->avail_in = 0;
+  while (true) {
+    context_->next_out = out_buf.data();
+    context_->avail_out = pdfium::checked_cast<uint32_t>(out_buf.size());
+    const int rc = deflate(context_.get(), Z_FINISH);
+    if (rc != Z_OK && rc != Z_STREAM_END) {
+      return false;
+    }
+    const size_t produced = out_buf.size() - context_->avail_out;
+    if (produced > 0 && !sink(pdfium::span(out_buf).first(produced))) {
+      return false;
+    }
+    if (rc == Z_STREAM_END) {
+      finished_ = true;
+      return true;
+    }
+  }
+}
+
+void StreamingFlateInflater::InflateDeleter::operator()(
+    z_stream_s* context) const {
+  if (context) {
+    FlateEnd(context);
+  }
+}
+
+StreamingFlateInflater::StreamingFlateInflater(RawReadFn raw_reader)
+    : raw_reader_(std::move(raw_reader)), in_buf_(65536) {
+  z_stream* p = FlateInit();
+  if (!p) {
+    return;
+  }
+  p->next_in = nullptr;
+  p->avail_in = 0;
+  context_.reset(p);
+  valid_ = true;
+}
+
+StreamingFlateInflater::~StreamingFlateInflater() = default;
+
+bool StreamingFlateInflater::ReadChunk(pdfium::span<uint8_t> out_buf,
+                                       size_t* out_read,
+                                       bool* out_eof) {
+  if (out_read) {
+    *out_read = 0;
+  }
+  if (out_eof) {
+    *out_eof = stream_ended_;
+  }
+  if (!valid_ || !out_read || !out_eof) {
+    return false;
+  }
+  if (stream_ended_) {
+    *out_eof = true;
+    return true;
+  }
+  if (out_buf.empty()) {
+    *out_read = 0;
+    *out_eof = false;
+    return true;
+  }
+
+  context_->next_out = out_buf.data();
+  context_->avail_out = pdfium::checked_cast<uint32_t>(out_buf.size());
+
+  while (context_->avail_out > 0 && !stream_ended_) {
+    if (context_->avail_in == 0 && !input_eof_) {
+      const size_t got = raw_reader_ ? raw_reader_(in_buf_) : 0;
+      if (got == 0) {
+        input_eof_ = true;
+      } else {
+        context_->next_in = in_buf_.data();
+        context_->avail_in = pdfium::checked_cast<uint32_t>(got);
+      }
+    }
+    if (context_->avail_in == 0 && input_eof_) {
+      stream_ended_ = true;
+      break;
+    }
+    const int rc = inflate(context_.get(), Z_SYNC_FLUSH);
+    if (rc == Z_STREAM_END) {
+      stream_ended_ = true;
+      break;
+    }
+    if (rc != Z_OK && rc != Z_BUF_ERROR) {
+      // Match FlateDecodeToSink: stop gracefully on trailing garbage.
+      stream_ended_ = true;
+      break;
+    }
+    if (rc == Z_BUF_ERROR && context_->avail_in == 0 && input_eof_) {
+      stream_ended_ = true;
+      break;
+    }
+  }
+
+  *out_read = out_buf.size() - context_->avail_out;
+  *out_eof = stream_ended_ && context_->avail_out > 0;
+  if (stream_ended_ && *out_read == 0) {
+    *out_eof = true;
+  }
+  return true;
 }
 
 }  // namespace fxcodec

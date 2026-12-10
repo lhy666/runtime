@@ -26,6 +26,7 @@
 #include "core/fpdfapi/edit/cpdf_stringarchivestream.h"
 #include "core/fpdfapi/page/cpdf_annotcontext.h"
 #include "core/fpdfapi/page/cpdf_form.h"
+#include "core/fpdfapi/page/cpdf_formobject.h"
 #include "core/fpdfapi/page/cpdf_page.h"
 #include "core/fpdfapi/page/cpdf_pageobject.h"
 #include "core/fpdfapi/page/cpdf_paintedbounds.h"
@@ -356,18 +357,35 @@ BlendMode GetEffectiveAnnotBlendMode(CPDF_AnnotContext* ctx) {
     return BlendMode::kNormal;
   }
 
-  // Iterate objects in creation order; pick first non-Normal encountered.
-  for (const auto& obj : *form) {
-    if (!obj) {
-      continue;
+  // Iterate objects in creation order (recursing into nested forms); pick
+  // first non-Normal encountered.
+  // EmbedPDF(baidu-annot-appearance): inspect nested Form XObjects up to
+  // depth 4 so wrapped opacity/crop forms still report inner blend modes.
+  auto find_blend = [](const CPDF_PageObjectHolder* holder, int depth,
+                       auto& self) -> BlendMode {
+    if (!holder) {
+      return BlendMode::kNormal;
     }
-    const CPDF_GeneralState& gs = obj->general_state();
-    BlendMode bm = gs.GetBlendType();
-    if (bm != BlendMode::kNormal) {
-      return bm;
+    for (const auto& obj : *holder) {
+      if (!obj) {
+        continue;
+      }
+      const BlendMode bm = obj->general_state().GetBlendType();
+      if (bm != BlendMode::kNormal) {
+        return bm;
+      }
+      if (depth < 4) {
+        if (const CPDF_FormObject* form_obj = obj->AsForm()) {
+          const BlendMode nested = self(form_obj->form(), depth + 1, self);
+          if (nested != BlendMode::kNormal) {
+            return nested;
+          }
+        }
+      }
     }
-  }
-  return BlendMode::kNormal;
+    return BlendMode::kNormal;
+  };
+  return find_blend(form, 0, find_blend);
 }
 
 // Promotes page |page_index| of |pdf| (see EPDFPage_PromoteInlineAnnotsRaw()):

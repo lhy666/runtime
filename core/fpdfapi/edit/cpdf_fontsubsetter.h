@@ -19,6 +19,8 @@ class CPDF_Document;
 class CPDF_Dictionary;
 class CPDF_Object;
 class CPDF_Page;
+// EmbedPDF(baidu-fontsubsetter-forms): recursive Form XObject collection.
+class CPDF_PageObjectHolder;
 class CPDF_Stream;
 class CPDF_TextObject;
 
@@ -76,11 +78,15 @@ class CPDF_FontSubsetter {
   // ascending order.
   void CollectSubsetCandidates(pdfium::span<const uint32_t> new_obj_nums);
 
-  // Gets the subset candidates from `page`. `new_obj_nums` must be sorted in
-  // ascending order.
+  // EmbedPDF(baidu-fontsubsetter-forms): recurse into nested Form XObjects
+  // with a cycle guard so glyphs used only inside forms stay in the subset.
   void CollectSubsetCandidatesFromPage(
       CPDF_Page* page,
       pdfium::span<const uint32_t> new_obj_nums);
+  void CollectSubsetCandidatesFromHolder(
+      CPDF_PageObjectHolder* holder,
+      pdfium::span<const uint32_t> new_obj_nums,
+      std::set<const CPDF_Stream*>* visited_forms);
 
   // Adds the characters used in `text` to `candidate`. Also adds widths to
   // `candidate` if `subset_widths` is true.

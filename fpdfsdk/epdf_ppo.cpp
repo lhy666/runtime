@@ -3,6 +3,8 @@
 
 #include "public/epdf_ppo.h"
 
+#include "fpdfsdk/epdf_ppo_internal.h"
+
 #include <stdint.h>
 
 #include <algorithm>
@@ -695,15 +697,16 @@ bool CanTakePageNumbers(const CPDF_Document* dest,
 
 }  // namespace
 
-FPDF_EXPORT FPDF_BOOL FPDF_CALLCONV
-EPDFDoc_ImportPages(FPDF_DOCUMENT dest_doc,
-                    FPDF_DOCUMENT src_doc,
-                    const int* page_indices,
-                    unsigned long length,
-                    int index,
-                    const uint32_t* page_objnums) {
-  CPDF_Document* dest = CPDFDocumentFromFPDFDocument(dest_doc);
-  CPDF_Document* src = CPDFDocumentFromFPDFDocument(src_doc);
+namespace epdf {
+
+// EmbedPDF(baidu-ppo-detached): shared entry exposing exporter object_number_map.
+bool ImportPagesWithMap(CPDF_Document* dest,
+                        CPDF_Document* src,
+                        const int* page_indices,
+                        unsigned long length,
+                        int index,
+                        const uint32_t* page_objnums,
+                        std::map<uint32_t, uint32_t>* out_object_map) {
   if (!dest || !src || dest == src || (page_indices && length == 0)) {
     return false;
   }
@@ -754,7 +757,26 @@ EPDFDoc_ImportPages(FPDF_DOCUMENT dest_doc,
   }
   FixParents(src, dest, exporter, plan, indices);
   LinkFields(src, dest, exporter, plan);
+  if (out_object_map) {
+    *out_object_map = exporter.object_number_map();
+  }
   return true;
+}
+
+}  // namespace epdf
+
+// EmbedPDF(baidu-ppo-detached): wrapper forwarding to ImportPagesWithMap.
+FPDF_EXPORT FPDF_BOOL FPDF_CALLCONV
+EPDFDoc_ImportPages(FPDF_DOCUMENT dest_doc,
+                    FPDF_DOCUMENT src_doc,
+                    const int* page_indices,
+                    unsigned long length,
+                    int index,
+                    const uint32_t* page_objnums) {
+  return epdf::ImportPagesWithMap(
+      CPDFDocumentFromFPDFDocument(dest_doc),
+      CPDFDocumentFromFPDFDocument(src_doc), page_indices, length, index,
+      page_objnums, /*out_object_map=*/nullptr);
 }
 
 FPDF_EXPORT unsigned long FPDF_CALLCONV

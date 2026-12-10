@@ -193,12 +193,20 @@ void AppendRedactLabelForRegion(CPDF_AnnotFontMap& map,
   field.alignment = q == 1 || q == 2 ? q : 0;
 
   const bool repeat = annot_dict->GetBooleanFor("Repeat", false);
+  // EmbedPDF(baidu-annot-appearance): center /Q 1 non-repeat labels
+  // vertically and horizontally via field.centered, keeping single-line CJK/Latin
+  // labels scaled to fit narrow/short regions without ugly mid-word wraps.
+  const bool has_explicit_newline =
+      overlay_text.Contains(L'\n') || overlay_text.Contains(L'\r');
+  const bool center_single = !repeat && field.alignment == 1;
+  field.centered = center_single;
   // A label shown once at auto-size (0) fits the region on one line: a
   // fitted size of several lines stops at 12pt (the rule for multi-line form
   // fields), which would leave a large region mostly empty. A label at a set
   // size, or a repeated one, wraps to the region.
   const bool fit_one_line = !repeat && FXSYS_IsFloatZero(da_font_size);
-  field.multiline = !fit_one_line;
+  field.multiline =
+      !fit_one_line && !(center_single && !has_explicit_newline);
   // A fitted size fits ALL the text into the region, so it cannot combine
   // with /Repeat (more repetitions would only shrink the font); pin a
   // concrete size for the repeat case when /DA asks for auto (size 0).
@@ -208,6 +216,28 @@ void AppendRedactLabelForRegion(CPDF_AnnotFontMap& map,
   }
   CPDF_RichTextLayout layout(&map, options);
   CPDF_RichTextLayout::Result laid = layout.ArrangeField(field, region);
+
+  // EmbedPDF(baidu-annot-appearance): shrink fixed-size centered label if needed.
+  if (center_single && !repeat && da_font_size > 0.0f && field.size > 2.0f) {
+    float max_line_width = 0.0f;
+    for (const auto& line : laid.lines) {
+      max_line_width = std::max(max_line_width, line.width);
+    }
+    const float max_w = region.Width() * 0.94f;
+    const float max_h = region.Height() * 0.90f;
+    if ((max_w > 0.0f && max_line_width > max_w) ||
+        (max_h > 0.0f && laid.content_height > max_h)) {
+      const float scale_w =
+          max_line_width > 0.0f ? max_w / max_line_width : 1.0f;
+      const float scale_h =
+          laid.content_height > 0.0f ? max_h / laid.content_height : 1.0f;
+      const float scale = std::min(scale_w, scale_h);
+      if (scale < 0.999f) {
+        field.size = std::max(2.0f, field.size * scale);
+        laid = layout.ArrangeField(field, region);
+      }
+    }
+  }
 
   if (repeat) {
     // Double the space-joined text until the wrapped layout covers the region
@@ -224,8 +254,55 @@ void AppendRedactLabelForRegion(CPDF_AnnotFontMap& map,
     }
   }
 
+  // EmbedPDF(baidu-annot-appearance): visually center single-line labels using glyph ink bounds.
+  CFX_FloatRect draw_region = region;
+  if (center_single && !repeat && !laid.lines.empty()) {
+    float ink_min_y = 0.0f;
+    float ink_max_y = 0.0f;
+    bool has_ink = false;
+    for (const auto& line : laid.lines) {
+      for (const auto& run : line.runs) {
+        RetainPtr<CPDF_Font> pdf_font = map.GetPDFFont(run.font_entry);
+        if (!pdf_font) {
+          continue;
+        }
+        const CFX_Font* cfx_font = pdf_font->GetFont();
+        for (const auto& glyph : run.glyphs) {
+          std::optional<FX_RECT> opt_bb = pdf_font->IsStandardFont()
+              ? std::optional<FX_RECT>(pdf_font->GetCharBBox(glyph.gid))
+              : (cfx_font ? const_cast<CFX_Font*>(cfx_font)->GetGlyphBBox(glyph.gid)
+                          : std::nullopt);
+          if (!opt_bb || (opt_bb->left == opt_bb->right &&
+                          opt_bb->top == opt_bb->bottom)) {
+            continue;
+          }
+          const float y0 =
+              std::min(opt_bb->top, opt_bb->bottom) * 0.001f * run.style.size;
+          const float y1 =
+              std::max(opt_bb->top, opt_bb->bottom) * 0.001f * run.style.size;
+          const float base_y =
+              region.top - line.baseline_y + run.rise + glyph.y_offset;
+          if (!has_ink) {
+            ink_min_y = base_y + y0;
+            ink_max_y = base_y + y1;
+            has_ink = true;
+          } else {
+            ink_min_y = std::min(ink_min_y, base_y + y0);
+            ink_max_y = std::max(ink_max_y, base_y + y1);
+          }
+        }
+      }
+    }
+    if (has_ink) {
+      const float dy =
+          0.5f * (region.bottom + region.top) - 0.5f * (ink_min_y + ink_max_y);
+      draw_region = CFX_FloatRect(region.left, region.bottom + dy, region.right,
+                                  region.top + dy);
+    }
+  }
+
   fxcrt::ostringstream body;
-  EmitFieldTextBody(body, laid, map, region);
+  EmitFieldTextBody(body, laid, map, draw_region);
   if (body.str().empty()) {
     return;
   }

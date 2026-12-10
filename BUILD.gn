@@ -204,6 +204,17 @@ source_set("pdfium_public_headers_impl") {
     "public/epdf_action.h",
     # EmbedPDF: the annotation API that extends public/fpdf_annot.h.
     "public/epdf_annot.h",
+    # Baidu workflow migration: headers.
+    "public/epdf_baidu_annot.h",
+    "public/epdf_baidu_attachment.h",
+    "public/epdf_baidu_decorations.h",
+    "public/epdf_baidu_edit.h",
+    "public/epdf_baidu_font.h",
+    "public/epdf_baidu_image.h",
+    "public/epdf_baidu_ppo.h",
+    "public/epdf_baidu_range.h",
+    "public/epdf_baidu_search.h",
+    "public/epdf_baidu_security.h",
     # EmbedPDF: what we add to public/fpdf_attachment.h.
     "public/epdf_attachment.h",
     # EmbedPDF: what we add to public/fpdf_catalog.h.

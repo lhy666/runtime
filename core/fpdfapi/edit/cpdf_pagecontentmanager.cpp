@@ -63,7 +63,10 @@ CPDF_PageContentManager::CPDF_PageContentManager(
 
     contents_array.Reset(indirect_obj->AsMutableArray());
     if (contents_array) {
-      if (pdfium::Contains(objects_with_multi_refs_,
+      // EmbedPDF(baidu-content-cow): always detach indirect /Contents arrays
+      // in COW mode so Undo can restore the original array reference intact.
+      if (document_->IsContentCowMode() ||
+          pdfium::Contains(objects_with_multi_refs_,
                            contents_array->GetObjNum())) {
         RetainPtr<CPDF_Array> cloned_contents_array =
             pdfium::WrapRetain(contents_array->Clone()->AsMutableArray());
@@ -191,7 +194,9 @@ void CPDF_PageContentManager::UpdateStream(size_t stream_index,
   RetainPtr<CPDF_Stream> existing_stream = GetStreamByIndex(stream_index);
   CHECK(existing_stream);
 
-  if (!pdfium::Contains(objects_with_multi_refs_,
+  // EmbedPDF(baidu-content-cow): write a fresh indirect stream in COW mode.
+  if (!document_->IsContentCowMode() &&
+      !pdfium::Contains(objects_with_multi_refs_,
                         existing_stream->GetObjNum())) {
     existing_stream->SetDataFromStringstreamAndRemoveFilter(buf);
     return;
@@ -202,6 +207,8 @@ void CPDF_PageContentManager::UpdateStream(size_t stream_index,
     RetainPtr<CPDF_Dictionary> page_dict = page_obj_holder_->GetMutableDict();
     page_dict->SetNewFor<CPDF_Reference>("Contents", document_,
                                          new_stream->GetObjNum());
+    contents_ = std::move(new_stream);
+    return;
   }
 
   RetainPtr<CPDF_Array> contents_array = GetContentsArray();

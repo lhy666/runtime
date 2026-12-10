@@ -398,9 +398,26 @@ std::optional<Capture> ReadCapture(CPDF_LayerDocument* layer,
       !IsOfFile(capture.manifest.Get(), layer)) {
     return std::nullopt;
   }
-  const int own_page =
-      kind == "Page" ? capture.manifest->GetIntegerFor("Page") : 0;
+  // EmbedPDF(baidu-ppo-detached): allow single-page ("Page") or multi-page
+  // ("Pages") captures past the boundary-object guard.
+  std::set<uint32_t> own_pages;
+  if (kind == "Page") {
+    const int own_page = capture.manifest->GetIntegerFor("Page");
+    if (own_page > 0) {
+      own_pages.insert(static_cast<uint32_t>(own_page));
+    }
+  } else if (kind == "Pages") {
+    RetainPtr<const CPDF_Array> pages_arr = capture.manifest->GetArrayFor("Pages");
+    for (size_t i = 0; pages_arr && i < pages_arr->size(); ++i) {
+      RetainPtr<const CPDF_Dictionary> entry = pages_arr->GetDictAt(i);
+      const int p = entry ? entry->GetIntegerFor("Page") : 0;
+      if (p > 0) {
+        own_pages.insert(static_cast<uint32_t>(p));
+      }
+    }
+  }
   while (true) {
+    // EmbedPDF(baidu-ppo-detached): parse strict objects against own_pages.
     parser.ToNextWord();
     if (parser.GetPos() >= parser.GetDocumentSize()) {
       break;
@@ -413,8 +430,7 @@ std::optional<Capture> ReadCapture(CPDF_LayerDocument* layer,
     const uint32_t objnum = object->GetObjNum();
     if (!objnum || objnum > layer->GetLastObjNum() ||
         capture.objects.contains(objnum) ||
-        (IsBoundaryObject(object.Get()) &&
-         objnum != static_cast<uint32_t>(own_page))) {
+        (IsBoundaryObject(object.Get()) && !own_pages.contains(objnum))) {
       return std::nullopt;
     }
     // A stream read from the capture keeps its bytes in memory, as stored.
@@ -1306,3 +1322,178 @@ EPDFAttachment_ImportRaw(FPDF_DOCUMENT document,
   auto tree = CPDF_NameTree::CreateWithRootNameArray(layer, "EmbeddedFiles");
   return tree && tree->AddValueAndName(std::move(entry), key);
 }
+
+namespace {
+
+// EmbedPDF(baidu-ppo-detached): restore one page entry from a multi-page capture.
+bool RestoreSingleCapturedPage(CPDF_LayerDocument* layer,
+                               const Capture& read,
+                               const CPDF_Dictionary* page_entry) {
+  const int page_number = page_entry->GetIntegerFor("Page");
+  const int after = page_entry->GetIntegerFor("After");
+  if (page_number <= 0 || after < 0 ||
+      static_cast<uint32_t>(page_number) > layer->GetLastObjNum()) {
+    return false;
+  }
+  const uint32_t page = static_cast<uint32_t>(page_number);
+  if (layer->GetPageIndex(page) >= 0) {
+    return false;
+  }
+  auto captured = read.objects.find(page);
+  const bool in_capture = captured != read.objects.end();
+  RetainPtr<const CPDF_Object> held = layer->FindLayerVersion(page);
+  const bool over_null = held && held->IsNull();
+  RetainPtr<const CPDF_Dictionary> reads_now =
+      ToDictionary(layer->GetOrParseIndirectObject(page));
+  const CPDF_Dictionary* comes_back = in_capture && (!held || over_null)
+                                          ? captured->second->AsDictionary()
+                                          : reads_now.Get();
+  if (!comes_back || comes_back->GetNameFor("Type") != "Page") {
+    return false;
+  }
+  const int anchor =
+      after > 0 ? layer->GetPageIndex(static_cast<uint32_t>(after)) : -1;
+  const int slot = anchor >= 0 ? anchor + 1 : 0;
+
+  RetainPtr<CPDF_Dictionary> page_dict =
+      ToDictionary(layer->GetMutableIndirectObject(page));
+  if (!page_dict || !layer->InsertExistingPage(slot, page_dict)) {
+    return false;
+  }
+  if (RetainPtr<const CPDF_Dictionary> inherited =
+          page_entry->GetDictFor("Inherited")) {
+    CPDF_DictionaryLocker locker(inherited);
+    for (const auto& [key, value] : locker) {
+      if (!IsInheritableKey(key.AsStringView()) ||
+          page_dict->KeyExist(key.AsStringView())) {
+        continue;
+      }
+      RetainPtr<const CPDF_Object> now =
+          InheritedValueOf(page_dict.Get(), key.c_str());
+      if (SyntaxOf(now.Get()) != SyntaxOf(value.Get())) {
+        page_dict->SetFor(key, value->Clone());
+      }
+    }
+  }
+  RetainPtr<const CPDF_Array> names = page_entry->GetArrayFor("Names");
+  for (size_t i = 0; names && i < names->size(); ++i) {
+    epdf::AddNamedPageIfFree(layer, names->GetUnicodeTextAt(i), page);
+  }
+  return true;
+}
+
+}  // namespace
+
+// Declared in public/epdf_baidu_ppo.h
+extern "C" {
+
+FPDF_EXPORT void* FPDF_CALLCONV
+EPDFBaidu_PagesExportRawToOwnedBuffer(FPDF_DOCUMENT document,
+                                      const uint32_t* page_objnums,
+                                      unsigned long count,
+                                      unsigned long* out_size) {
+  if (out_size) {
+    *out_size = 0;
+  }
+  CPDF_LayerDocument* layer = LayerOf(document);
+  if (!layer || !page_objnums || count == 0) {
+    return nullptr;
+  }
+  CPDF_DocumentViewScope view(layer);
+  auto span = UNSAFE_BUFFERS(
+      pdfium::span(page_objnums, pdfium::checked_cast<size_t>(count)));
+
+  RetainPtr<CPDF_Dictionary> manifest = NewManifest(layer, "Pages");
+  auto entries = manifest->SetNewFor<CPDF_Array>("Pages");
+  CaptureWriter writer(layer);
+
+  for (uint32_t page_objnum : span) {
+    if (!page_objnum) {
+      return nullptr;
+    }
+    const int page_index = layer->GetPageIndex(page_objnum);
+    if (page_index < 0) {
+      return nullptr;
+    }
+    RetainPtr<const CPDF_Dictionary> before =
+        page_index > 0 ? layer->GetPageDictionary(page_index - 1) : nullptr;
+    auto entry = entries->AppendNew<CPDF_Dictionary>();
+    entry->SetNewFor<CPDF_Number>("Page",
+                                  pdfium::checked_cast<int>(page_objnum));
+    entry->SetNewFor<CPDF_Number>(
+        "After", before ? pdfium::checked_cast<int>(before->GetObjNum()) : 0);
+    auto names = entry->SetNewFor<CPDF_Array>("Names");
+    for (const WideString& key : epdf::NamedPageKeysOf(layer, page_objnum)) {
+      names->AppendNew<CPDF_String>(key.AsStringView());
+    }
+    RetainPtr<const CPDF_Dictionary> page =
+        layer->GetPageDictionary(page_index);
+    auto inherited = entry->SetNewFor<CPDF_Dictionary>("Inherited");
+    for (const char* key : kInheritableKeys) {
+      RetainPtr<const CPDF_Object> value =
+          page && !page->KeyExist(key) ? InheritedValueOf(page.Get(), key)
+                                       : nullptr;
+      if (value) {
+        inherited->SetFor(key, value->Clone());
+        writer.AddReachOf(value.Get());
+      }
+    }
+    writer.AddPage(page_objnum);
+  }
+  return ToOwnedBuffer(writer.Write(manifest.Get()), out_size);
+}
+
+FPDF_EXPORT FPDF_BOOL FPDF_CALLCONV
+EPDFBaidu_PagesImportRaw(FPDF_DOCUMENT document,
+                         const void* capture,
+                         unsigned long size) {
+  CPDF_LayerDocument* layer = LayerOf(document);
+  if (!layer || !layer->InTransaction() || !capture || !size) {
+    return 0;
+  }
+  CPDF_DocumentViewScope view(layer);
+  std::optional<Capture> read = ReadCapture(
+      layer,
+      UNSAFE_BUFFERS(pdfium::span(static_cast<const uint8_t*>(capture), size)),
+      "Pages");
+  if (!read) {
+    return 0;
+  }
+  RetainPtr<const CPDF_Array> pages_arr = read->manifest->GetArrayFor("Pages");
+  if (!pages_arr || pages_arr->IsEmpty()) {
+    return 0;
+  }
+  // Pre-delete over_null layer placeholders and validate all entries before
+  // installing shared objects.
+  for (size_t i = 0; i < pages_arr->size(); ++i) {
+    RetainPtr<const CPDF_Dictionary> entry = pages_arr->GetDictAt(i);
+    if (!entry) {
+      return 0;
+    }
+    const int page_num = entry->GetIntegerFor("Page");
+    if (page_num <= 0 ||
+        static_cast<uint32_t>(page_num) > layer->GetLastObjNum()) {
+      return 0;
+    }
+    const uint32_t page = static_cast<uint32_t>(page_num);
+    if (layer->GetPageIndex(page) >= 0) {
+      return 0;
+    }
+    RetainPtr<const CPDF_Object> held = layer->FindLayerVersion(page);
+    if (held && held->IsNull() && read->objects.contains(page)) {
+      layer->DeleteIndirectObject(page);
+    }
+  }
+  if (!InstallObjects(layer, *read)) {
+    return 0;
+  }
+  for (size_t i = 0; i < pages_arr->size(); ++i) {
+    if (!RestoreSingleCapturedPage(layer, *read,
+                                   pages_arr->GetDictAt(i).Get())) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
+}  // extern "C"

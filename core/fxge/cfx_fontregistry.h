@@ -52,6 +52,13 @@ class CFX_FontRegistry {
                                    int weight,
                                    int italic,
                                    pdfium::span<const uint8_t> data);
+  // EmbedPDF(baidu-freetype-codecs): register a font collection (.ttc/.otc) or
+  // multi-face WOFF2 by face index, extracting a standalone SFNT program.
+  static FontId RegisterMemoryFontCollection(const ByteString& family_name,
+                                             int weight,
+                                             int italic,
+                                             pdfium::span<const uint8_t> data,
+                                             uint32_t face_index);
   static FontId RegisterFont(const ByteString& family_name,
                              int weight,
                              int italic,
@@ -115,6 +122,9 @@ class CFX_FontRegistry {
                                         int weight,
                                         bool italic);
   static bool SupportsUnicode(FontId font_id, uint32_t unicode);
+  // EmbedPDF(baidu-freetype-codecs): true when the font carries color glyph
+  // tables (COLR/CPAL vectors or CBDT/sbix bitmaps).
+  static bool HasColorGlyphs(FontId font_id);
   // |for_authoring|: the glyph will be written into new text (annotation
   // appearance), so fonts not authorized for editing are skipped. Rendering
   // existing page text passes false.

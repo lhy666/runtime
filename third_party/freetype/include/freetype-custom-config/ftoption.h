@@ -193,7 +193,8 @@ FT_BEGIN_HEADER
   /*   Define this macro if you want to enable this `feature'.  See also   */
   /*   the macro FT_CONFIG_OPTION_SYSTEM_ZLIB below.                       */
   /*                                                                       */
-#undef FT_CONFIG_OPTION_USE_ZLIB
+/* EmbedPDF(baidu-freetype-codecs): enable WOFF1 zlib decoding */
+#define FT_CONFIG_OPTION_USE_ZLIB
 
 
   /*************************************************************************/
@@ -255,7 +256,9 @@ FT_BEGIN_HEADER
   /*                                                                       */
   /*   Define this macro if you want to enable this `feature'.             */
   /*                                                                       */
-/* #define FT_CONFIG_OPTION_USE_PNG */
+/* EmbedPDF(baidu-freetype-codecs): enable PNG bitmaps and WOFF2 brotli decoding */
+#define FT_CONFIG_OPTION_USE_PNG
+#define FT_CONFIG_OPTION_USE_BROTLI
 
 
   /*************************************************************************/
@@ -540,7 +543,8 @@ FT_BEGIN_HEADER
   /* embedded bitmaps in all formats using the SFNT module (namely         */
   /* TrueType & OpenType).                                                 */
   /*                                                                       */
-#undef TT_CONFIG_OPTION_EMBEDDED_BITMAPS
+/* EmbedPDF(baidu-freetype-codecs): enable embedded bitmaps (CBDT/sbix) */
+#define TT_CONFIG_OPTION_EMBEDDED_BITMAPS
 
 
   /*************************************************************************/

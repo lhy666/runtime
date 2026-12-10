@@ -6,6 +6,8 @@
 
 #include "core/fpdfapi/edit/cpdf_pageexporter.h"
 
+#include <vector>
+
 #include "constants/page_object.h"
 #include "core/fpdfapi/parser/cpdf_dictionary.h"
 #include "core/fpdfapi/parser/cpdf_document.h"
@@ -28,7 +30,11 @@ bool CPDF_PageExporter::ExportPages(pdfium::span<const uint32_t> page_indices,
     return false;
   }
 
+  // EmbedPDF(baidu-ppo-detached): two-pass export maps all page object numbers
+  // before retargeting references so forward cross-page links resolve.
   int curpage = index;
+  std::vector<RetainPtr<CPDF_Dictionary>> created_pages;
+  created_pages.reserve(page_indices.size());
   for (size_t i = 0; i < page_indices.size(); ++i) {
     const uint32_t pageIndex = page_indices[i];
     // EmbedPDF(chosen-object-numbers): the copy at the caller's number.
@@ -90,12 +96,17 @@ bool CPDF_PageExporter::ExportPages(pdfium::span<const uint32_t> page_indices,
     CopyInheritable(dest_page_dict, src_page_dict,
                     pdfium::page_object::kRotate);
 
-    // Update the reference
+    // EmbedPDF(baidu-ppo-detached): record mapping in Pass 1 before Pass 2
+    // retargets references across all exported pages.
     uint32_t old_page_obj_num = src_page_dict->GetObjNum();
     uint32_t new_page_obj_num = dest_page_dict->GetObjNum();
     AddObjectMapping(old_page_obj_num, new_page_obj_num);
-    UpdateReference(dest_page_dict);
+    created_pages.push_back(std::move(dest_page_dict));
     ++curpage;
+  }
+
+  for (auto& dest_page_dict : created_pages) {
+    UpdateReference(dest_page_dict);
   }
 
   return true;

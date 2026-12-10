@@ -505,6 +505,10 @@ bool CPDF_LayerDocument::BeginTransaction() {
   transaction_->root_before = GetCachedRootDict();
   transaction_->info_before = GetCachedInfoDict();
   transaction_->epoch_at_begin = overlay_epoch_;
+  // EmbedPDF(baidu-layer-security): capture pending security at transaction start.
+  if (const PendingSecurity* pending = GetPendingSecurity()) {
+    transaction_->pending_security_before = *pending;
+  }
   return true;
 }
 
@@ -561,6 +565,12 @@ bool CPDF_LayerDocument::AbortTransaction() {
   // which the transaction never wrote.
   SetCachedRootDict(std::move(tx->root_before));
   SetCachedInfoDict(std::move(tx->info_before));
+  // EmbedPDF(baidu-layer-security): restore pending security on abort.
+  if (tx->pending_security_before.has_value()) {
+    SetPendingSecurity(std::move(*tx->pending_security_before));
+  } else {
+    ClearPendingSecurity();
+  }
   // Object numbers are not given back: anything that remembers a number from
   // this transaction must never meet a later object under it.
   std::vector<RetainPtr<const CPDF_Object>> unreachable;

@@ -70,6 +70,9 @@ source_set("fxcrt") {
     # operating system's secure random source (ledger rule save-security).
     "epdf_secure_random.cpp",
     "epdf_secure_random.h",
+    # EmbedPDF(baidu-icu-search): ICU-backed page search & text folding.
+    "epdf_baidu_icu_search.cpp",
+    "epdf_baidu_icu_search.h",
     "fileaccess_iface.h",
     "fixed_size_data_vector.h",
     "fx_2d_size.h",
@@ -176,6 +179,8 @@ source_set("fxcrt") {
   deps = [
     "//third_party/dragonbox",
     "//third_party/fast_float",
+    # EmbedPDF(baidu-icu-search): regex and full-text ICU support.
+    "//third_party/icu:icui18n",
   ]
   public_deps = [
     "//third_party/abseil-cpp:absl",
