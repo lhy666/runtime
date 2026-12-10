@@ -55,8 +55,10 @@ jobs:
       - name: Verify reachability and release immutability
         id: resolve
         shell: bash
+        env:
+          INPUT_COMMIT: ${{ inputs.commit }}
         run: |
-          raw="${{ inputs.commit }}"
+          raw="$INPUT_COMMIT"
           sha="$(git rev-parse --verify "${raw}^{commit}")"
           if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
             echo "Invalid commit SHA: $raw" >&2
@@ -79,9 +81,11 @@ jobs:
       - name: Resolve viewer lock
         id: viewer
         shell: bash
+        env:
+          INPUT_VIEWER_REF: ${{ inputs.viewer_ref }}
         run: |
           read -r lock_repo lock_commit < scripts/pdf-editor-runtime/viewer.lock
-          override="${{ inputs.viewer_ref }}"
+          override="$INPUT_VIEWER_REF"
           if [[ -n "$override" ]]; then
             echo "commit=$override" >> "$GITHUB_OUTPUT"
           else
@@ -252,20 +256,6 @@ jobs:
           cache: pnpm
           cache-dependency-path: viewer/pnpm-lock.yaml
 
-      - name: Select Xcode
-        if: runner.os == 'macOS'
-        run: |
-          if [[ -d "/Applications/Xcode_26.0.app" ]]; then
-            sudo xcode-select -s "/Applications/Xcode_26.0.app"
-          else
-            latest_xcode="$(ls -d /Applications/Xcode_*.app 2>/dev/null | sort -V | tail -n1 || true)"
-            if [[ -n "$latest_xcode" ]]; then
-              sudo xcode-select -s "$latest_xcode"
-            fi
-          fi
-          xcode-select -p
-          xcodebuild -version
-
       - name: Install viewer dependencies
         shell: bash
         run: |
@@ -288,12 +278,14 @@ jobs:
 
       - name: Compute viewer build inputs fingerprint before patching
         shell: bash
+        env:
+          VIEWER_REPO: ${{ needs.gate.outputs.viewer_repo }}
         run: |
           node runtime-repo/scripts/pdf-editor-runtime/assemble-release.mjs --self-test
           node runtime-repo/scripts/pdf-editor-runtime/assemble-release.mjs \
             --compute-viewer-inputs \
             --viewer-dir=viewer \
-            --viewer-repo="${{ needs.gate.outputs.viewer_repo }}" \
+            --viewer-repo="$VIEWER_REPO" \
             --repo-root=runtime-repo \
             --out-json=out/viewer-inputs.json
 
