@@ -371,8 +371,8 @@ function runAssemble(opts) {
     sourceTests,
     runners: {
       wasm32: 'ubuntu-24.04',
-      'darwin-arm64': 'macos-15',
-      'darwin-x64': 'macos-15',
+      'darwin-arm64': 'macos-14',
+      'darwin-x64': 'macos-14',
       'win32-x64': 'windows-2022',
     },
     viewer: viewerMeta,

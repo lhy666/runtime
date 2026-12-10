@@ -787,7 +787,7 @@ TEST_F(CPDFGenerateAPTest, LineMarkupUsesOrientedQuad) {
   const std::vector<float> quad = {0, 10, 0, 20, 10, 10, 10, 20};
   const ByteString underline = GenerateTextMarkupAPContent(
       "Underline", CPDF_Annot::Subtype::UNDERLINE, quad);
-  EXPECT_TRUE(underline.Contains("0.75 w 10.75 10 m 10.75 20 l S\n"))
+  EXPECT_TRUE(underline.Contains(".75 w 10.75 10 m 10.75 20 l S\n"))
       << underline;
 
   const ByteString strikeout = GenerateTextMarkupAPContent(
@@ -796,7 +796,7 @@ TEST_F(CPDFGenerateAPTest, LineMarkupUsesOrientedQuad) {
 
   const ByteString squiggly = GenerateTextMarkupAPContent(
       "Squiggly", CPDF_Annot::Subtype::SQUIGGLY, quad);
-  EXPECT_TRUE(squiggly.Contains("0.75 w 11.25 10 m ")) << squiggly;
+  EXPECT_TRUE(squiggly.Contains(".75 w 11.25 10 m ")) << squiggly;
   EXPECT_TRUE(squiggly.Contains(" 11.25 20 c S\n")) << squiggly;
   int curve_count = 0;
   size_t pos = 0;

@@ -142,8 +142,8 @@ jobs:
       matrix:
         include:
           - { target: wasm32,       runner: ubuntu-24.04 }
-          - { target: darwin-arm64, runner: macos-15 }
-          - { target: darwin-x64,   runner: macos-15 }
+          - { target: darwin-arm64, runner: macos-14 }
+          - { target: darwin-x64,   runner: macos-14 }
           - { target: win32-x64,    runner: windows-2022 }
     env:
       PDF_RUNTIME_FORK_URL: https://github.com/${{ github.repository }}.git
@@ -331,8 +331,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { target: darwin-arm64, runner: macos-15 }
-          - { target: darwin-x64,   runner: macos-15 }
+          - { target: darwin-arm64, runner: macos-14 }
+          - { target: darwin-x64,   runner: macos-14 }
           - { target: win32-x64,    runner: windows-2022 }
     steps:
       - uses: actions/checkout@v6
