@@ -55,15 +55,18 @@ case "$TARGET" in
     codesign -v --strict "$DYLIB"
     codesign -v --strict "$NODE_ADDON"
 
-    if [[ "$TARGET" == "darwin-arm64" ]]; then
+    HOST_ARCH="$(uname -m)"
+    if [[ ( "$TARGET" == "darwin-arm64" && "$HOST_ARCH" == "arm64" ) || ( "$TARGET" == "darwin-x64" && "$HOST_ARCH" == "x86_64" ) ]]; then
       node -e "
         const mod = require(process.argv[1]);
         const keys = Object.keys(mod || {});
         if (keys.length < 50 || typeof mod.FPDF_InitLibraryWithConfig !== 'function') {
           throw new Error('Unexpected pdf-runtime.node exports: ' + keys.length);
         }
-        console.log('darwin-arm64 addon load verified:', keys.length, 'exports');
+        console.log('${TARGET} addon load verified:', keys.length, 'exports');
       " "$NODE_ADDON"
+    else
+      echo "Skipping host dlopen check for ${TARGET} on ${HOST_ARCH} runner"
     fi
     ;;
 

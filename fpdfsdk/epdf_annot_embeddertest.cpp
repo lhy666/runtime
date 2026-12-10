@@ -3672,7 +3672,9 @@ TEST_F(EPDFAnnotEmbedderTest, RegistrationRefusesUnsupportedProgramFormats) {
     EXPECT_TRUE(font.LoadFaceZeroFromSpan(ttc, /*force_vertical=*/false,
                                           /*object_tag=*/0));
   }
-  EXPECT_EQ(0u, EPDFFont_RegisterMemFont64("Roboto TTC", 400, 0, ttc.data(),
+  // EmbedPDF(baidu-freetype-codecs): collections now register their face as a
+  // standalone sfnt.
+  EXPECT_NE(0u, EPDFFont_RegisterMemFont64("Roboto TTC", 400, 0, ttc.data(),
                                            ttc.size()));
 
   const std::string type1 = "%!PS-AdobeFont-1.0: NotAFont";

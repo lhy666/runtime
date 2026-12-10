@@ -1,0 +1,76 @@
+name: Rebaseline PDFium Embedder Expectations
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: Full 40-char commit SHA to run --write-results on
+        required: true
+      embedder_filter:
+        description: GTest filter for pdfium_embeddertests
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  PDF_RUNTIME_FORK_URL: https://github.com/${{ github.repository }}.git
+
+jobs:
+  rebaseline:
+    name: Rebaseline embedder expectations (Linux x64)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.commit }}
+
+      - name: Install depot_tools
+        shell: bash
+        run: |
+          git clone https://chromium.googlesource.com/chromium/tools/depot_tools.git "$RUNNER_TEMP/depot_tools"
+          echo "$RUNNER_TEMP/depot_tools" >> "$GITHUB_PATH"
+
+      - name: Install Linux base deps
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake clang lld curl g++ pkg-config tar
+
+      - name: Install independent save checker
+        shell: bash
+        run: |
+          python3 -m venv "$RUNNER_TEMP/save-check"
+          "$RUNNER_TEMP/save-check/bin/python" -m pip install -r testing/tools/requirements-save-check.txt
+          echo "EPDF_SAVE_CHECK_PYTHON=$RUNNER_TEMP/save-check/bin/python" >> "$GITHUB_ENV"
+
+      - name: Run selected embedder tests with --write-results
+        shell: bash
+        env:
+          PDF_RUNTIME_REF: ${{ inputs.commit }}
+          PDFIUM_TEST_SUITE: embedder
+          PDFIUM_EMBEDDER_FILTER: ${{ inputs.embedder_filter }}
+          PDFIUM_GTEST_ARGS: --write-results
+        run: scripts/embedpdf-runtime/test-target.sh linux-x64 || echo "comparison diffs are expected while rebaselining"
+
+      - name: Collect updated expectation files
+        shell: bash
+        run: |
+          mkdir -p out/rebaseline/files
+          git status --porcelain -- testing/resources > out/rebaseline/changed.txt
+          git diff --name-only -- testing/resources > out/rebaseline/paths.txt
+          while IFS= read -r rel; do
+            [[ -z "$rel" ]] && continue
+            mkdir -p "out/rebaseline/files/$(dirname "$rel")"
+            cp "$rel" "out/rebaseline/files/$rel"
+          done < out/rebaseline/paths.txt
+          cat out/rebaseline/changed.txt
+
+      - name: Upload rebaseline artifacts
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: rebaseline-outputs
+          path: |
+            out/rebaseline/
+            out/embedpdf-runtime-test-results/linux-x64/

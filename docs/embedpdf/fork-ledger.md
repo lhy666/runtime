@@ -652,14 +652,14 @@ goes in our `public/epdf_<name>.h`, never in upstream's header. The implementati
 **Rule.** Enable FreeType `ZLIB` (WOFF1), `BROTLI` (WOFF2), `PNG` + `EMBEDDED_BITMAPS` (CBDT/sbix color emoji) and expose `CFX_Face` SFNT/color/outline helpers for `CFX_FontRegistry` and `CPDF_AppearanceGenerator`.
 **Why.** Lets PDFium decode WOFF1, WOFF2, TTC/OTC collections, and color bitmap glyphs natively in WASM without `woff2.wasm` or JS font conversion.
 **Where.** `third_party/freetype/include/freetype-custom-config/ftoption.h`, `third_party/BUILD.gn`, `core/fxge/cfx_face.{h,cpp}`, `core/fxge/cfx_fontregistry.{h,cpp}`.
-**Guarded by.** Host C++ tests and SDK real-font integration tests.
+**Guarded by.** Host C++ tests, SDK real-font integration tests, and `EPDFAnnotEmbedderTest.RegistrationRefusesUnsupportedProgramFormats`.
 **When upstream touches this.** Keep the `ftoption.h` defines, `fx_freetype` deps, and `CFX_Face` / `CFX_FontRegistry` helpers.
 
 ### baidu-annot-appearance
 **Rule.** Generate proportional descender-clearing markup APs, synthetic bold/italic + COLR/CBDT color emoji FreeText APs, centered/fitted redaction `/OverlayText`, and nested Form blend-mode inspection directly in PDFium.
 **Why.** Eliminates temporary JS multi-document PDF appearance hacks and live-page redaction stamping.
 **Where.** `core/fpdfdoc/cpdf_appearancegenerator_freetext.cpp`, `cpdf_appearancegenerator_markup.cpp`, `cpdf_appearancegenerator_redaction.cpp`, `fpdfsdk/epdf_annot.cpp`, `fpdfsdk/epdf_baidu_annot.cpp`.
-**Guarded by.** SDK annotation and redaction integration tests and `CPDFGenerateAPTest.LineMarkupUsesOrientedQuad`.
+**Guarded by.** SDK annotation and redaction integration tests, `CPDFGenerateAPTest.LineMarkupUsesOrientedQuad`, `FPDFAnnotEmbedderTest.RenderMultilineMarkupAnnotWithoutAP`, and `FPDFAnnotEmbedderTest.AddAndSaveUnderlineAnnotation`.
 **When upstream touches this.** Preserve synthetic bold/italic, color emoji, markup envelope math, and redaction centering hooks.
 
 ### baidu-page-decorations
