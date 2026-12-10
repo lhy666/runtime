@@ -45,7 +45,7 @@ SetClip_PathFill rule=winding matrix=[1.0000,0.0000,0.0000,-1.0000,0.0000,792.00
 RestoreState
 SaveState
 RestoreState
-SetClip_PathFill rule=winding matrix=[1.0000,0.0000,0.0000,-1.0000,0.0000,792.0000] points=[move(140.8026,706.2644) line(140.8026,718.9139) line(157.2112,718.9139) line(157.2112,706.2644) line(140.8026,706.2644,close)]
-DrawPath fill=0x00000000 stroke=0xff000000 rule=no-fill stroke_state=[width=1.0000 cap=butt join=miter miter=10.0000] matrix=[1.0000,0.0000,0.0000,-1.0000,0.0000,792.0000] points=[move(140.8030,707.2640) line(157.2110,707.2640)]
+SetClip_PathFill rule=winding matrix=[1.0000,0.0000,0.0000,-0.9174,0.0000,732.6416] points=[move(140.8026,705.1260) line(140.8026,718.9139) line(157.2112,718.9139) line(157.2112,705.1260) line(140.8026,705.1260,close)]
+DrawPath fill=0x00000000 stroke=0xff000000 rule=no-fill stroke_state=[width=0.7590 cap=butt join=miter miter=10.0000] matrix=[1.0000,0.0000,0.0000,-0.9174,0.0000,732.6416] points=[move(140.8026,705.5054) line(157.2112,705.5054)]
 RestoreState
 RestoreState
