@@ -142,7 +142,7 @@ jobs:
       matrix:
         include:
           - { target: wasm32,       runner: ubuntu-24.04 }
-          - { target: darwin-arm64, runner: macos-26 }
+          - { target: darwin-arm64, runner: macos-26-intel }
           - { target: darwin-x64,   runner: macos-26-intel }
           - { target: win32-x64,    runner: windows-2022 }
     env:
@@ -331,7 +331,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { target: darwin-arm64, runner: macos-26 }
+          - { target: darwin-arm64, runner: macos-26-intel }
           - { target: darwin-x64,   runner: macos-26-intel }
           - { target: win32-x64,    runner: windows-2022 }
     steps:
