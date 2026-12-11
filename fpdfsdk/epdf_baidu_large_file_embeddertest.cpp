@@ -332,9 +332,9 @@ TEST_F(EPDFBaiduLargeFileEmbedderTest, FiveGiBOpenEditDeltaArtifactDigest) {
   ASSERT_TRUE(AddSquareAnnotationAndCommit(layer.get()));
 
   int save_status = -1;
-  FPDF_BOOL changed = FALSE;
+  FPDF_BOOL changed = false;
   ASSERT_TRUE(EPDFBaidu_SaveLayerDeltaToPathEx(
-      layer.get(), delta_path.c_str(), /*append=*/FALSE, &save_status, &changed));
+      layer.get(), delta_path.c_str(), /*append=*/false, &save_status, &changed));
   EXPECT_EQ(EPDFLayerSaveStatus_kSuccess, save_status);
   EXPECT_TRUE(changed);
 
@@ -344,9 +344,9 @@ TEST_F(EPDFBaiduLargeFileEmbedderTest, FiveGiBOpenEditDeltaArtifactDigest) {
 
   // Append delta directly to the cloned 5 GiB base file and reopen from path.
   save_status = -1;
-  changed = FALSE;
+  changed = false;
   ASSERT_TRUE(EPDFBaidu_SaveLayerDeltaToPathEx(
-      layer.get(), combined_path.c_str(), /*append=*/TRUE, &save_status,
+      layer.get(), combined_path.c_str(), /*append=*/true, &save_status,
       &changed));
   EXPECT_EQ(EPDFLayerSaveStatus_kSuccess, save_status);
   EXPECT_TRUE(changed);
@@ -410,9 +410,9 @@ TEST_F(EPDFBaiduLargeFileEmbedderTest, FiveGiBOpenEditDeltaArtifactDigest) {
   ASSERT_GE(fd, 0);
   std::vector<uint8_t> buf(128);
   ASSERT_EQ(32, pread(fd, buf.data(), 32, 0));
-  CryptSha256Update(&ctx, pdfium::span(buf).first(32));
+  CryptSha256Update(&ctx, pdfium::span(buf).first(32u));
   ASSERT_EQ(128, pread(fd, buf.data(), 128, static_cast<off_t>(obj_offset)));
-  CryptSha256Update(&ctx, pdfium::span(buf).first(128));
+  CryptSha256Update(&ctx, pdfium::span(buf).first(128u));
   CryptSha256Finish(&ctx, expected_seg1);
   close(fd);
   EXPECT_EQ(expected_seg1, api_digest);
@@ -451,9 +451,9 @@ TEST_F(EPDFBaiduLargeFileEmbedderTest, TenPointFiveGiBXRefStreamAutoSwitch) {
   ASSERT_TRUE(AddSquareAnnotationAndCommit(layer.get()));
 
   int save_status = -1;
-  FPDF_BOOL changed = FALSE;
+  FPDF_BOOL changed = false;
   ASSERT_TRUE(EPDFBaidu_SaveLayerDeltaToPathEx(
-      layer.get(), delta_path.c_str(), /*append=*/FALSE, &save_status, &changed));
+      layer.get(), delta_path.c_str(), /*append=*/false, &save_status, &changed));
   EXPECT_EQ(EPDFLayerSaveStatus_kSuccess, save_status);
   EXPECT_TRUE(changed);
 
@@ -462,7 +462,7 @@ TEST_F(EPDFBaiduLargeFileEmbedderTest, TenPointFiveGiBXRefStreamAutoSwitch) {
   EXPECT_EQ(delta_bytes.find("xref\r\n"), std::string::npos);
 
   ASSERT_TRUE(EPDFBaidu_SaveLayerDeltaToPathEx(
-      layer.get(), combined_path.c_str(), /*append=*/TRUE, &save_status,
+      layer.get(), combined_path.c_str(), /*append=*/true, &save_status,
       &changed));
   EXPECT_EQ(EPDFLayerSaveStatus_kSuccess, save_status);
 
