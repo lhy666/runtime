@@ -798,8 +798,9 @@ CPDF_DataAvail::DocAvailStatus CPDF_DataAvail::CheckLinearizedData() {
   }
 
   if (!main_xref_load_tried_) {
+    // EmbedPDF(baidu-large-file-64bit): linearized /Prev can exceed 32-bit range.
     const FX_SAFE_FILESIZE prev =
-        document_->GetParser()->GetTrailer()->GetIntegerFor("Prev");
+        document_->GetParser()->GetTrailer()->GetInteger64For("Prev");
     const FX_FILESIZE main_xref_offset = prev.ValueOrDefault(-1);
     if (main_xref_offset < 0) {
       return kDataError;

@@ -1,6 +1,7 @@
 // Copyright 2026 CloudPDF LTD
 // SPDX-License-Identifier: Apache-2.0
 
+#include "build/build_config.h"
 #include "public/fpdfview.h"
 
 #include <array>
@@ -43,8 +44,16 @@ CPDF_LayerDocument* LayerFromFPDFDocument(FPDF_DOCUMENT layer) {
 }
 
 constexpr FX_FILESIZE kReservedDeltaHeadroom = 16 * 1024 * 1024;
+// EmbedPDF(baidu-large-file-64bit): 32-bit targets (wasm32) keep the 4 GiB
+// append-only ceiling; 64-bit native targets allow > 4 GiB base files (beyond
+// 9.31 GiB, CPDF_Creator auto-switches to 64-bit /W[0 8 2] XRef streams).
+#if defined(ARCH_CPU_64_BITS)
+constexpr FX_FILESIZE kSafeNotionalStartOffsetMax =
+    std::numeric_limits<FX_FILESIZE>::max() - kReservedDeltaHeadroom;
+#else
 constexpr FX_FILESIZE kSafeNotionalStartOffsetMax =
     0xffffffff - kReservedDeltaHeadroom;
+#endif
 // A layer artifact: a header, the layer's raw delta, and (version 2) its
 // birth list. Version 2's header also carries the layer's last object number:
 // the numbers it has handed out, deleted ones included, so a reopened layer

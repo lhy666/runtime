@@ -72,6 +72,11 @@ class CPDF_Dictionary final : public CPDF_Object {
   int GetIntegerFor(ByteStringView key) const;
   int GetIntegerFor(ByteStringView key, int default_int) const;
   int GetDirectIntegerFor(ByteStringView key) const;
+  // EmbedPDF(baidu-large-file-64bit): 64-bit dictionary integer getters for
+  // /Prev, /XRefStm, /Length, and > 2 GiB offsets.
+  int64_t GetInteger64For(ByteStringView key) const;
+  int64_t GetInteger64For(ByteStringView key, int64_t default_int) const;
+  int64_t GetDirectInteger64For(ByteStringView key) const;
   float GetFloatFor(ByteStringView key) const;
   RetainPtr<const CPDF_Dictionary> GetDictFor(ByteStringView key) const;
   RetainPtr<CPDF_Dictionary> GetMutableDictFor(ByteStringView key);

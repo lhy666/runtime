@@ -32,13 +32,25 @@ CPDF_Number::CPDF_Number(float value) : number_(value) {}
 
 CPDF_Number::CPDF_Number(ByteStringView str) : number_(str) {}
 
+// EmbedPDF(baidu-large-file-64bit): construct wide 64-bit PDF numbers.
+CPDF_Number::CPDF_Number(const FX_Number& number) : number_(number) {}
+
 CPDF_Number::~CPDF_Number() = default;
+
+// static
+RetainPtr<CPDF_Number> CPDF_Number::FromInt64(int64_t value) {
+  return pdfium::MakeRetain<CPDF_Number>(FX_Number::FromInt64(value));
+}
 
 CPDF_Object::Type CPDF_Number::GetType() const {
   return kNumber;
 }
 
 RetainPtr<CPDF_Object> CPDF_Number::Clone() const {
+  // EmbedPDF(baidu-large-file-64bit): preserve wide 64-bit integers on Clone().
+  if (number_.HasWideInt()) {
+    return FromInt64(number_.GetSigned64());
+  }
   return number_.IsInteger()
              ? pdfium::MakeRetain<CPDF_Number>(number_.GetSigned())
              : pdfium::MakeRetain<CPDF_Number>(number_.GetFloat());
@@ -52,6 +64,11 @@ int CPDF_Number::GetInteger() const {
   return number_.GetSigned();
 }
 
+int64_t CPDF_Number::GetInteger64() const {
+  // EmbedPDF(baidu-large-file-64bit): exact 64-bit integer accessor.
+  return number_.GetSigned64();
+}
+
 CPDF_Number* CPDF_Number::AsMutableNumber() {
   return this;
 }
@@ -63,6 +80,13 @@ void CPDF_Number::SetString(const ByteString& str) {
 }
 
 ByteString CPDF_Number::GetString() const {
+  // EmbedPDF(baidu-large-file-64bit): preserve exact 64-bit decimal text when
+  // wide_int_ is populated.
+  if (number_.HasWideInt()) {
+    fxcrt::ostringstream sstream;
+    sstream << number_.GetSigned64();
+    return ByteString(sstream);
+  }
   return number_.IsInteger() ? ByteString::FormatInteger(number_.GetSigned())
                              : FloatToString(GetNumber());
 }

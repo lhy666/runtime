@@ -665,7 +665,7 @@ goes in our `public/epdf_<name>.h`, never in upstream's header. The implementati
 ### baidu-page-decorations
 **Rule.** Expose native `/Root /OCProperties` OCG layer controls and ISO 32000-1 §14.8.2.2 `/Artifact` + Form XObject `/PieceInfo /ADBE_CompoundType` page decoration authoring/listing/removal (Watermark, HeaderFooter, PageNumber, Background).
 **Why.** Moves watermark/header-footer/page-number/CropBox background out of `/Annots` and ephemeral JS state into standard shared vector/image PDF page content with Acrobat/WPS decoration detection and removal.
-**Where.** `public/epdf_baidu_decorations.h`, `fpdfsdk/epdf_baidu_decorations.cpp`, `fpdfsdk/epdf_baidu_json.h`.
+**Where.** `public/epdf_baidu_decorations.h`, `fpdfsdk/epdf_baidu_decorations.cpp`, `fpdfsdk/epdf_baidu_json.h`, `core/fpdfapi/parser/cpdf_parser.{h,cpp}`, `core/fpdfapi/parser/cpdf_syntax_parser.{h,cpp}`.
 **Guarded by.** Engine page-background tests and SDK watermark/header-footer/page-number integration tests.
 **When upstream touches this.** Isolated in Baidu extension files; preserve `CPDF_DocumentViewScope` read guards and COW page resource/content updates.
 
@@ -724,3 +724,10 @@ goes in our `public/epdf_<name>.h`, never in upstream's header. The implementati
 **Where.** `core/fpdfapi/font/cpdf_cidfont.{h,cpp}`.
 **Guarded by.** `fpdfsdk/epdf_baidu_cidfont_embeddertest.cpp` and `packages/engine/main/test/text-edit-unembedded-cid.test.ts`.
 **When upstream touches this.** Keep `metrics_checked_` guarding `CheckFontMetrics()`, keep whitespace glyphs empty, and keep synthetic metric boxes uncached in `char_bbox_`.
+
+### baidu-large-file-64bit
+**Rule.** Preserve exact 32-bit `FX_Number` and `0xffffffff` (`wasm32`) limits while adding parallel `wide_int_` (`int64_t`) / `GetInteger64*()` accessors in parser objects, 64-bit `/Prev` / `/XRefStm` / `/Length` / XRef-stream entry parsing (`GetVarInt64`), `#if defined(ARCH_CPU_64_BITS)`-guarded 64-bit `CPDF_Creator` (`<= 9.31 GiB` 10-digit xref or `/W[0 8 2]`, `> 9.31 GiB` `/W[0 8 2]` / `/W[1 8 2]` XRef streams) and `epdf_layer.cpp` offsets, plus UTF-8 `EPDFBaidu_*` path base loading, saving, and byte-range digest APIs.
+**Why.** Unlocks `> 4 GiB` and `> 9.31 GiB` local PDF open/edit/save/sign on 64-bit native desktop targets without changing `wasm32` behavior or hitting Windows LLP64 `FPDF_FILEACCESS` `unsigned long` (`4 GiB - 1`) limits.
+**Where.** `core/fxcrt/cfx_fileaccess_windows.cpp`, `core/fxcrt/fx_number.{h,cpp}`, `core/fpdfapi/parser/{cpdf_object,cpdf_number,cpdf_reference,cpdf_dictionary,cpdf_array,cpdf_parser,cpdf_syntax_parser,cpdf_cross_ref_avail,cpdf_data_avail}.{h,cpp}`, `core/fpdfapi/edit/cpdf_creator.{h,cpp}`, `fpdfsdk/epdf_layer.cpp`, `public/epdf_baidu_file.h`, `fpdfsdk/epdf_baidu_file.cpp`.
+**Guarded by.** `fxnumber*` unit tests and `epdf_baidu_large_file_embeddertest.cpp` (`5 GiB` and `10.5 GiB` PDFs) plus Electron `4.5 GiB` native smoke tests.
+**When upstream touches this.** Keep `ARCH_CPU_64_BITS` guards isolated from `wasm32`, keep `FX_Number::value_` / `GetSigned()` / `GetFloat()` identical for 32-bit callers, and keep `EPDFBaidu_*` path helpers additive.

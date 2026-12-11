@@ -192,6 +192,24 @@ int CPDF_Dictionary::GetDirectIntegerFor(ByteStringView key) const {
   return p ? p->GetInteger() : 0;
 }
 
+// EmbedPDF(baidu-large-file-64bit): 64-bit dictionary integer getters for
+// /Prev, /XRefStm, /Length, and > 2 GiB offsets.
+int64_t CPDF_Dictionary::GetInteger64For(ByteStringView key) const {
+  const CPDF_Object* p = GetObjectForInternal(key);
+  return p ? p->GetInteger64() : 0;
+}
+
+int64_t CPDF_Dictionary::GetInteger64For(ByteStringView key,
+                                         int64_t def) const {
+  const CPDF_Object* p = GetObjectForInternal(key);
+  return p ? p->GetInteger64() : def;
+}
+
+int64_t CPDF_Dictionary::GetDirectInteger64For(ByteStringView key) const {
+  const CPDF_Number* p = ToNumber(GetObjectForInternal(key));
+  return p ? p->GetInteger64() : 0;
+}
+
 float CPDF_Dictionary::GetFloatFor(ByteStringView key) const {
   const CPDF_Object* p = GetObjectForInternal(key);
   return p ? p->GetNumber() : 0;

@@ -17,6 +17,7 @@
 #include "public/epdf_baidu_attachment.h"
 #include "public/epdf_baidu_decorations.h"
 #include "public/epdf_baidu_edit.h"
+#include "public/epdf_baidu_file.h"
 #include "public/epdf_baidu_font.h"
 #include "public/epdf_baidu_image.h"
 #include "public/epdf_baidu_ppo.h"
@@ -274,6 +275,13 @@ int CheckEmbedPDFCApi(void) {
   CHK(EPDFBaidu_TextObjClone);
   CHK(EPDFBaidu_TextObjGetSpacing);
   CHK(EPDFBaidu_TextObjSetSpacing);
+
+  // epdf_baidu_file.h
+  CHK(EPDFBaidu_LoadBaseDocumentFromPath);
+  CHK(EPDFBaidu_SaveAsCopyToPathEx);
+  CHK(EPDFBaidu_SaveLayerArtifactToPathEx);
+  CHK(EPDFBaidu_SaveLayerDeltaToPathEx);
+  CHK(EPDFBaidu_SigDigestPathRange);
 
   // epdf_baidu_font.h
   CHK(EPDFBaidu_FontHasColorGlyphs);

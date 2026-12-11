@@ -228,3 +228,67 @@ TEST(fxnumber, FromStringOtherFormsUseTheGeneralCode) {
   EXPECT_EQ(12, FX_Number("12abc").GetSigned());
   EXPECT_FLOAT_EQ(0.1f, FX_Number("0.1000000000000").GetFloat());
 }
+
+// EmbedPDF(baidu-large-file-64bit): verify 64-bit integer accessors and factory
+// preserve 32-bit GetSigned() semantics while retaining exact > 2 GiB / 4 GiB
+// values for byte offsets and stream lengths.
+TEST(fxnumber, WideInt64) {
+  EXPECT_FALSE(FX_Number("123").HasWideInt());
+  EXPECT_EQ(123LL, FX_Number("123").GetSigned64());
+
+  // Unsigned 32-bit values in [INT32_MAX+1, UINT32_MAX] remain negative in
+  // GetSigned() (PDF /P flags), while GetSigned64() exposes exact unsigned.
+  FX_Number mid("3221225472");
+  EXPECT_FALSE(mid.HasWideInt());
+  EXPECT_EQ(-1073741824, mid.GetSigned());
+  EXPECT_EQ(3221225472LL, mid.GetSigned64());
+
+  // Unsigned > UINT32_MAX: 32-bit GetSigned() stays 0, GetSigned64() is exact.
+  FX_Number over4g("5000000000");
+  EXPECT_TRUE(over4g.HasWideInt());
+  EXPECT_TRUE(over4g.IsInteger());
+  EXPECT_FALSE(over4g.IsSigned());
+  EXPECT_EQ(0, over4g.GetSigned());
+  EXPECT_EQ(5000000000LL, over4g.GetSigned64());
+
+  FX_Number over10g("11274289152");
+  EXPECT_TRUE(over10g.HasWideInt());
+  EXPECT_EQ(0, over10g.GetSigned());
+  EXPECT_EQ(11274289152LL, over10g.GetSigned64());
+
+  // Signed overflow beyond int32_t range.
+  FX_Number plusOver("+5000000000");
+  EXPECT_TRUE(plusOver.HasWideInt());
+  EXPECT_EQ(0, plusOver.GetSigned());
+  EXPECT_EQ(5000000000LL, plusOver.GetSigned64());
+
+  FX_Number negOver("-5000000000");
+  EXPECT_TRUE(negOver.HasWideInt());
+  EXPECT_EQ(0, negOver.GetSigned());
+  EXPECT_EQ(-5000000000LL, negOver.GetSigned64());
+
+  // int64_t extremes.
+  FX_Number max64("9223372036854775807");
+  EXPECT_TRUE(max64.HasWideInt());
+  EXPECT_EQ(std::numeric_limits<int64_t>::max(), max64.GetSigned64());
+
+  FX_Number min64("-9223372036854775808");
+  EXPECT_TRUE(min64.HasWideInt());
+  EXPECT_EQ(std::numeric_limits<int64_t>::min(), min64.GetSigned64());
+
+  // Trailing non-digits do not populate wide_int_.
+  FX_Number trailing("5000000000abc");
+  EXPECT_FALSE(trailing.HasWideInt());
+  EXPECT_EQ(0, trailing.GetSigned64());
+
+  // Factory for direct 64-bit construction.
+  FX_Number constructedSmall = FX_Number::FromInt64(42LL);
+  EXPECT_FALSE(constructedSmall.HasWideInt());
+  EXPECT_EQ(42, constructedSmall.GetSigned());
+  EXPECT_EQ(42LL, constructedSmall.GetSigned64());
+
+  FX_Number constructedWide = FX_Number::FromInt64(6000000000LL);
+  EXPECT_TRUE(constructedWide.HasWideInt());
+  EXPECT_EQ(0, constructedWide.GetSigned());
+  EXPECT_EQ(6000000000LL, constructedWide.GetSigned64());
+}

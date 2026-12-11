@@ -88,6 +88,16 @@ uint32_t GetVarInt(pdfium::span<const uint8_t> input) {
   return result;
 }
 
+// EmbedPDF(baidu-large-file-64bit): 64-bit field reader for /W field 2 byte
+// offsets in XRef streams of > 4 GiB PDFs.
+uint64_t GetVarInt64(pdfium::span<const uint8_t> input) {
+  uint64_t result = 0;
+  for (uint8_t c : input) {
+    result = (result << 8) | c;
+  }
+  return result;
+}
+
 // The following 3 functions retrieve variable length entries from
 // cross-reference streams, as described in ISO 32000-1:2008 table 18. There are
 // only 3 fields for any given entry.
@@ -96,9 +106,10 @@ uint32_t GetFirstXRefStreamEntry(pdfium::span<const uint8_t> entry_span,
   return GetVarInt(entry_span.first(field_widths[0]));
 }
 
-uint32_t GetSecondXRefStreamEntry(pdfium::span<const uint8_t> entry_span,
+// EmbedPDF(baidu-large-file-64bit): support up to 8-byte XRef stream offsets.
+uint64_t GetSecondXRefStreamEntry(pdfium::span<const uint8_t> entry_span,
                                   pdfium::span<const uint32_t> field_widths) {
-  return GetVarInt(entry_span.subspan(field_widths[0], field_widths[1]));
+  return GetVarInt64(entry_span.subspan(field_widths[0], field_widths[1]));
 }
 
 uint32_t GetThirdXRefStreamEntry(pdfium::span<const uint8_t> entry_span,
@@ -430,7 +441,9 @@ bool CPDF_Parser::LoadAllCrossRefTablesAndStreams(FX_FILESIZE xref_offset) {
     xref_stream_list.push_back(xref_offset);
   } else {
     xref_list.push_back(xref_offset);
-    xref_stream_list.push_back(GetTrailer()->GetDirectIntegerFor("XRefStm"));
+    // EmbedPDF(baidu-large-file-64bit): /XRefStm can exceed INT32_MAX / UINT32_MAX.
+    xref_stream_list.push_back(static_cast<FX_FILESIZE>(
+        GetTrailer()->GetDirectInteger64For("XRefStm")));
   }
 
   if (!FindAllCrossReferenceTablesAndStream(xref_offset, xref_list,
@@ -509,7 +522,9 @@ bool CPDF_Parser::LoadLinearizedAllCrossRefTable(FX_FILESIZE main_xref_offset) {
   // Read /XRefStm from the first-page trailer. No need to read /Prev for the
   // first-page trailer, as the caller already did that and passed it in as
   // |main_xref_offset|.
-  FX_FILESIZE xref_stm = GetTrailer()->GetDirectIntegerFor("XRefStm");
+  // EmbedPDF(baidu-large-file-64bit): support > 2 GiB /XRefStm offsets.
+  FX_FILESIZE xref_stm =
+      static_cast<FX_FILESIZE>(GetTrailer()->GetDirectInteger64For("XRefStm"));
   std::vector<FX_FILESIZE> xref_list{main_xref_offset};
   std::vector<FX_FILESIZE> xref_stream_list{xref_stm};
 
@@ -736,8 +751,10 @@ bool CPDF_Parser::FindAllCrossReferenceTablesAndStream(
   std::set<FX_FILESIZE> seen_xref_offset{main_xref_offset};
 
   // When the trailer doesn't have Prev entry or Prev entry value is not
-  // numerical, GetDirectInteger() returns 0. Loading will end.
-  FX_FILESIZE xref_offset = GetTrailer()->GetDirectIntegerFor("Prev");
+  // numerical, GetDirectInteger64() returns 0. Loading will end.
+  // EmbedPDF(baidu-large-file-64bit): /Prev offsets can exceed 32-bit limits.
+  FX_FILESIZE xref_offset =
+      static_cast<FX_FILESIZE>(GetTrailer()->GetDirectInteger64For("Prev"));
   while (xref_offset > 0) {
     // Check for circular references.
     if (pdfium::Contains(seen_xref_offset, xref_offset)) {
@@ -768,10 +785,13 @@ bool CPDF_Parser::FindAllCrossReferenceTablesAndStream(
 
       // The trailer for cross reference tables may point to a cross reference
       // stream as well.
+      // EmbedPDF(baidu-large-file-64bit): /XRefStm and /Prev can exceed 32 bits.
       xref_list.insert(xref_list.begin(), xref_offset);
-      xref_stream_list.insert(xref_stream_list.begin(),
-                              trailer_dict->GetIntegerFor("XRefStm"));
-      xref_offset = trailer_dict->GetDirectIntegerFor("Prev");
+      xref_stream_list.insert(
+          xref_stream_list.begin(),
+          static_cast<FX_FILESIZE>(trailer_dict->GetInteger64For("XRefStm")));
+      xref_offset =
+          static_cast<FX_FILESIZE>(trailer_dict->GetDirectInteger64For("Prev"));
 
       // SLOW ...
       cross_ref_table_ = CPDF_CrossRefTable::MergeUp(
@@ -875,8 +895,9 @@ bool CPDF_Parser::LoadCrossRefStream(FX_FILESIZE* pos, bool is_main_xref) {
   }
 
   RetainPtr<const CPDF_Dictionary> dict = pStream->GetDict();
-  const int32_t prev = dict->GetIntegerFor("Prev");
-  if (prev < 0) {
+  // EmbedPDF(baidu-large-file-64bit): /Prev offsets in XRef streams can exceed 32 bits.
+  const int64_t prev = dict->GetInteger64For("Prev");
+  if (prev < 0 || !pdfium::IsValueInRangeForNumericType<FX_FILESIZE>(prev)) {
     return false;
   }
 
@@ -1005,7 +1026,8 @@ void CPDF_Parser::ProcessCrossRefStreamEntry(
   }
 
   if (type == ObjectType::kNormal) {
-    const uint32_t offset = GetSecondXRefStreamEntry(entry_span, field_widths);
+    // EmbedPDF(baidu-large-file-64bit): support > 4 GiB stream entry offsets.
+    const uint64_t offset = GetSecondXRefStreamEntry(entry_span, field_widths);
     const uint32_t gen_num = GetThirdXRefStreamEntry(entry_span, field_widths);
     if (pdfium::IsValueInRangeForNumericType<FX_FILESIZE>(offset) &&
         pdfium::IsValueInRangeForNumericType<uint16_t>(gen_num)) {
@@ -1101,6 +1123,50 @@ uint32_t CPDF_Parser::GetRootObjNum() const {
 // filling the document's caches.
 RetainPtr<CPDF_Object> CPDF_Parser::ParseIndirectObject(uint32_t objnum) {
   return ParseIndirectObjectInternal(objnum, objects_holder_.Get(), nullptr);
+}
+
+// EmbedPDF(baidu-page-decorations): peek an indirect dictionary without
+// streaming its payload or polluting objects_holder_.
+CPDF_Parser::HeaderPeekStatus CPDF_Parser::PeekIndirectObjectHeaderDict(
+    uint32_t objnum,
+    RetainPtr<const CPDF_Dictionary>* out_dict) {
+  if (out_dict) {
+    out_dict->Reset();
+  }
+  if (!IsValidObjectNumber(objnum) || pdfium::Contains(parsing_obj_nums_, objnum)) {
+    return HeaderPeekStatus::kNotFound;
+  }
+  const auto* info = cross_ref_table_->GetObjectInfo(objnum);
+  if (!info || info->type == ObjectType::kFree) {
+    return HeaderPeekStatus::kNotFound;
+  }
+  if (info->type == ObjectType::kCompressed) {
+    return HeaderPeekStatus::kCompressedOrNonDict;
+  }
+  if (info->pos <= 0 || !syntax_) {
+    return HeaderPeekStatus::kNotFound;
+  }
+
+  ScopedSetInsertion local_insert(&parsing_obj_nums_, objnum);
+  const FX_FILESIZE saved_pos = syntax_->GetPos();
+  syntax_->SetPos(info->pos);
+  RetainPtr<CPDF_Dictionary> dict =
+      syntax_->PeekIndirectObjectHeaderDict(objects_holder_.Get());
+  syntax_->SetPos(saved_pos);
+  if (!dict || (objnum && dict->GetObjNum() != objnum)) {
+    return HeaderPeekStatus::kNotFound;
+  }
+  const bool should_decrypt = security_handler_ &&
+                              security_handler_->GetCryptoHandler() &&
+                              objnum != metadata_objnum_;
+  if (should_decrypt &&
+      !security_handler_->GetCryptoHandler()->DecryptObjectTree(dict)) {
+    return HeaderPeekStatus::kNotFound;
+  }
+  if (out_dict) {
+    *out_dict = std::move(dict);
+  }
+  return HeaderPeekStatus::kDictionary;
 }
 
 RetainPtr<CPDF_Object> CPDF_Parser::ParseIndirectObjectForSave(
@@ -1519,7 +1585,8 @@ std::vector<unsigned int> CPDF_Parser::GetTrailerEnds() {
 
 bool CPDF_Parser::WriteToArchive(IFX_ArchiveStream* archive,
                                  FX_FILESIZE src_size) {
-  static constexpr FX_FILESIZE kBufferSize = 4096;
+  // EmbedPDF(baidu-large-file-64bit): 256 KiB copy buffer speeds up multi-GiB copies.
+  static constexpr FX_FILESIZE kBufferSize = 262144;
   DataVector<uint8_t> buffer(kBufferSize);
   syntax_->SetPos(0);
   while (src_size) {

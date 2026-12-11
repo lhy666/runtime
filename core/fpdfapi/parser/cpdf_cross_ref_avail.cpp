@@ -152,14 +152,15 @@ bool CPDF_CrossRefAvail::CheckCrossRefTableTrailer() {
     return false;
   }
 
-  const int32_t xrefpos = trailer->GetDirectIntegerFor(kPrevCrossRefFieldKey);
+  // EmbedPDF(baidu-large-file-64bit): support > 2 GiB /Prev and /XRefStm offsets.
+  const int64_t xrefpos = trailer->GetDirectInteger64For(kPrevCrossRefFieldKey);
   if (xrefpos > 0 &&
       pdfium::IsValueInRangeForNumericType<FX_FILESIZE>(xrefpos)) {
     AddCrossRefForCheck(static_cast<FX_FILESIZE>(xrefpos));
   }
 
-  const int32_t stream_xref_offset =
-      trailer->GetDirectIntegerFor(kPrevCrossRefStreamOffsetFieldKey);
+  const int64_t stream_xref_offset =
+      trailer->GetDirectInteger64For(kPrevCrossRefStreamOffsetFieldKey);
   if (stream_xref_offset > 0 &&
       pdfium::IsValueInRangeForNumericType<FX_FILESIZE>(stream_xref_offset)) {
     AddCrossRefForCheck(static_cast<FX_FILESIZE>(stream_xref_offset));
@@ -190,7 +191,8 @@ bool CPDF_CrossRefAvail::CheckCrossRefStream() {
   }
 
   if (trailer->GetNameFor(kTypeFieldKey) == kXRefKeyword) {
-    const int32_t xrefpos = trailer->GetIntegerFor(kPrevCrossRefFieldKey);
+    // EmbedPDF(baidu-large-file-64bit): support > 2 GiB /Prev in XRef streams.
+    const int64_t xrefpos = trailer->GetInteger64For(kPrevCrossRefFieldKey);
     if (xrefpos > 0 &&
         pdfium::IsValueInRangeForNumericType<FX_FILESIZE>(xrefpos)) {
       AddCrossRefForCheck(static_cast<FX_FILESIZE>(xrefpos));

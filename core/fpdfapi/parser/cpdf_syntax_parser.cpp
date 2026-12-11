@@ -662,7 +662,9 @@ RetainPtr<CPDF_Object> CPDF_SyntaxParser::GetObjectBodyInternal(
     }
 
     AutoRestorer<FX_FILESIZE> pos_restorer(&pos_);
-    if (GetNextWord().word != "stream") {
+    // EmbedPDF(baidu-page-decorations): return the header dictionary
+    // without invoking ReadStream() when peeking indirect stream metadata.
+    if (skip_stream_body_ || GetNextWord().word != "stream") {
       return dict;
     }
     pos_restorer.AbandonRestoration();
@@ -673,6 +675,13 @@ RetainPtr<CPDF_Object> CPDF_SyntaxParser::GetObjectBodyInternal(
   }
 
   return nullptr;
+}
+
+RetainPtr<CPDF_Dictionary> CPDF_SyntaxParser::PeekIndirectObjectHeaderDict(
+    CPDF_IndirectObjectHolder* pObjList) {
+  AutoRestorer<bool> skip_restorer(&skip_stream_body_);
+  skip_stream_body_ = true;
+  return ToDictionary(GetIndirectObject(pObjList, ParseType::kLoose));
 }
 
 RetainPtr<CPDF_Object> CPDF_SyntaxParser::GetIndirectObject(
@@ -783,7 +792,9 @@ RetainPtr<CPDF_Stream> CPDF_SyntaxParser::ReadStream(
     RetainPtr<CPDF_Dictionary> dict) {
   RetainPtr<const CPDF_Number> pLenObj =
       ToNumber(dict->GetDirectObjectFor("Length"));
-  FX_FILESIZE len = pLenObj ? pLenObj->GetInteger() : -1;
+  // EmbedPDF(baidu-large-file-64bit): /Length can be 2..4 GiB or > 4 GiB.
+  FX_FILESIZE len =
+      pLenObj ? static_cast<FX_FILESIZE>(pLenObj->GetInteger64()) : -1;
 
   // Locate the start of stream.
   ToNextLine();

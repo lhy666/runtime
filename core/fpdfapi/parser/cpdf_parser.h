@@ -101,6 +101,17 @@ class CPDF_Parser {
 
   RetainPtr<CPDF_Object> ParseIndirectObject(uint32_t objnum);
 
+  // EmbedPDF(baidu-page-decorations): inspect an indirect dictionary header
+  // without reading stream payload or caching the object in objects_holder_.
+  enum class HeaderPeekStatus : uint8_t {
+    kNotFound,
+    kCompressedOrNonDict,
+    kDictionary,
+  };
+  HeaderPeekStatus PeekIndirectObjectHeaderDict(
+      uint32_t objnum,
+      RetainPtr<const CPDF_Dictionary>* out_dict);
+
   // EmbedPDF(save-traversal): a save reads objects without filling the live
   // document's caches.
   // Parse from the loaded bytes without populating the document's caches.

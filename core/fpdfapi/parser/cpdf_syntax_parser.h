@@ -59,6 +59,10 @@ class CPDF_SyntaxParser {
   RetainPtr<CPDF_Object> GetObjectBody(CPDF_IndirectObjectHolder* pObjList);
   RetainPtr<CPDF_Object> GetIndirectObject(CPDF_IndirectObjectHolder* pObjList,
                                            ParseType parse_type);
+  // EmbedPDF(baidu-page-decorations): parse an indirect object's header
+  // dictionary without reading any trailing stream payload.
+  RetainPtr<CPDF_Dictionary> PeekIndirectObjectHeaderDict(
+      CPDF_IndirectObjectHolder* pObjList);
 
   ByteString GetKeyword();
   void ToNextLine();
@@ -137,6 +141,9 @@ class CPDF_SyntaxParser {
 
   // The syntax parser records traversed trailer end byte offsets here.
   UnownedPtr<std::vector<unsigned int>> trailer_ends_;
+  // EmbedPDF(baidu-page-decorations): when true, return dictionary without
+  // reading any trailing stream body.
+  bool skip_stream_body_ = false;
 };
 
 #endif  // CORE_FPDFAPI_PARSER_CPDF_SYNTAX_PARSER_H_

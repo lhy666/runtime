@@ -29,9 +29,13 @@ bool CFX_FileAccess_Windows::Open(const ByteString& file_name) {
   }
 
   WideString wname = WideString::FromUTF8(ByteStringView(file_name));
-  file_ = ::CreateFileW(wname.c_str(), GENERIC_READ,
-                        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-                        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  // EmbedPDF(baidu-large-file-64bit): Include FILE_SHARE_DELETE so atomic
+  // sibling temp-file replacement succeeds on Windows while a base document
+  // handle remains open.
+  file_ = ::CreateFileW(
+      wname.c_str(), GENERIC_READ,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
   if (file_ == INVALID_HANDLE_VALUE) {
     file_ = nullptr;
   }

@@ -38,6 +38,12 @@ int CPDF_Reference::GetInteger() const {
   return obj ? obj->GetInteger() : 0;
 }
 
+// EmbedPDF(baidu-large-file-64bit): delegate 64-bit integer read to target.
+int64_t CPDF_Reference::GetInteger64() const {
+  const CPDF_Object* obj = FastGetDirect();
+  return obj ? obj->GetInteger64() : 0;
+}
+
 const CPDF_Dictionary* CPDF_Reference::GetDictInternal() const {
   const CPDF_Object* obj = FastGetDirect();
   return obj ? obj->GetDictInternal() : nullptr;

@@ -22,6 +22,7 @@ source_set("fpdfsdk") {
     "epdf_baidu_attachment.cpp",
     "epdf_baidu_decorations.cpp",
     "epdf_baidu_edit.cpp",
+    "epdf_baidu_file.cpp",
     "epdf_baidu_font.cpp",
     "epdf_baidu_image.cpp",
     "epdf_baidu_json.h",
@@ -263,6 +264,8 @@ pdfium_embeddertest_source_set("embeddertests") {
     "epdf_richtextlayout_embeddertest.cpp",
     # EmbedPDF: covers flattening and annotation export (public/epdf_flatten.h).
     "epdf_flatten_embeddertest.cpp",
+    # EmbedPDF: covers baidu 64-bit large file path APIs and > 4 GiB / > 9.31 GiB XRef streams.
+    "epdf_baidu_large_file_embeddertest.cpp",
     # EmbedPDF: covers base documents and layers (public/epdf_layer.h).
     "epdf_layer_embeddertest.cpp",
     # EmbedPDF: covers saves (public/epdf_save.h).

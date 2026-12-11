@@ -29,6 +29,8 @@ class CPDF_Reference final : public CPDF_Object {
   ByteString GetString() const override;
   float GetNumber() const override;
   int GetInteger() const override;
+  // EmbedPDF(baidu-large-file-64bit): delegate 64-bit integer read to target.
+  int64_t GetInteger64() const override;
   CPDF_Reference* AsMutableReference() override;
   // EmbedPDF(save-generations): writers carry the write context.
   using CPDF_Object::WriteTo;

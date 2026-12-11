@@ -107,6 +107,9 @@ class CPDF_Object : public Retainable {
   virtual WideString GetUnicodeText() const;
   virtual float GetNumber() const;
   virtual int GetInteger() const;
+  // EmbedPDF(baidu-large-file-64bit): 64-bit integer accessor for byte offsets
+  // and stream lengths exceeding 32-bit limits.
+  virtual int64_t GetInteger64() const;
 
   // Can only be called for objects of types: `kBoolean`, `kNumber`, `kName`,
   // and `kString`.

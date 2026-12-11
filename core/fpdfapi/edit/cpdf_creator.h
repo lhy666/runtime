@@ -13,6 +13,8 @@
 #include <memory>
 #include <vector>
 
+#include "build/build_config.h"
+
 #include "core/fpdfapi/parser/cpdf_write_context.h"
 #include "core/fxcrt/fx_stream.h"
 #include "core/fxcrt/fx_string.h"
@@ -79,6 +81,9 @@ class CPDF_Creator final : public CPDF_WriteContext {
 
   // EmbedPDF(layer-save): FormatXrefOffset10() for tests.
   static ByteString FormatXrefOffset10ForTesting(FX_FILESIZE offset);
+  // EmbedPDF(baidu-large-file-64bit): let tests simulate > 9.31 GiB start
+  // offsets without writing multi-gigabyte intermediate files.
+  void SetNotionalStartOffsetForTesting(FX_FILESIZE offset);
 
   // EmbedPDF(layer-save): what the last incremental save of a layer found. A
   // save writes what changed from the BASE (overlay objects equal to their
@@ -192,6 +197,12 @@ class CPDF_Creator final : public CPDF_WriteContext {
   bool subset_new_fonts_ = false;
   // EmbedPDF(layer-save): the append-only mode, and why a save failed.
   bool is_incremental_append_only_ = false;
+#if defined(ARCH_CPU_64_BITS)
+  // EmbedPDF(baidu-large-file-64bit): set when xref_start_ exceeds 10 decimal
+  // digits (~9.31 GiB) so Stage 4 writes a 64-bit /Type/XRef stream.
+  bool force_64bit_xref_stream_ = false;
+  FX_FILESIZE testing_start_offset_ = 0;
+#endif
   FailureReason failure_reason_ = FailureReason::kNone;
   // EmbedPDF(signatures): see RequireNewChangingID().
   bool require_new_changing_id_ = false;

@@ -88,6 +88,18 @@ FX_Number::FX_Number(int32_t value) : value_(value) {}
 
 FX_Number::FX_Number(float value) : value_(value) {}
 
+// EmbedPDF(baidu-large-file-64bit): construct 64-bit integer numbers.
+// static
+FX_Number FX_Number::FromInt64(int64_t value) {
+  if (pdfium::IsValueInRangeForNumericType<int32_t>(value)) {
+    return FX_Number(static_cast<int32_t>(value));
+  }
+  FX_Number result;
+  result.value_ = static_cast<int32_t>(0);
+  result.wide_int_ = value;
+  return result;
+}
+
 FX_Number::FX_Number(ByteStringView strc) {
   // EmbedPDF(render-speedup): common forms take the fast path, same results.
   if (strc.IsEmpty() || DecodeCommonForm(strc, value_)) {
@@ -105,6 +117,10 @@ FX_Number::FX_Number(ByteStringView strc) {
   // unsigned and then check for overflow if the user actually signed the value.
   // The Permissions flag is listed in ISO 32000-1:2008 spec, table 22.
   FX_SAFE_UINT32 unsigned_val = 0;
+  // EmbedPDF(baidu-large-file-64bit): shadow 64-bit accumulator preserves exact
+  // integer offsets/lengths when the 32-bit value_ resets on overflow.
+  pdfium::CheckedNumeric<uint64_t> unsigned_val64 = 0;
+  bool bHasDigits = false;
   bool bIsSigned = false;
   bool bNegative = false;
   size_t cc = 0;
@@ -121,7 +137,34 @@ FX_Number::FX_Number(ByteStringView strc) {
     // Deliberately not using FXSYS_DecimalCharToInt() in a tight loop to avoid
     // a duplicate FXSYS_IsDecimalDigit() call. Note that the order of operation
     // is important to avoid unintentional overflows.
-    unsigned_val = unsigned_val * 10 + (strc.CharAt(cc) - '0');
+    // EmbedPDF(baidu-large-file-64bit): feed 64-bit accumulator in lockstep.
+    const uint32_t digit = static_cast<uint32_t>(strc.CharAt(cc) - '0');
+    unsigned_val = unsigned_val * 10 + digit;
+    unsigned_val64 = unsigned_val64 * 10 + digit;
+    bHasDigits = true;
+  }
+
+  if (cc == strc.GetLength() && bHasDigits && unsigned_val64.IsValid()) {
+    const uint64_t val64 = unsigned_val64.ValueOrDie();
+    constexpr uint64_t kMaxInt64 =
+        static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+    constexpr uint64_t kAbsMinInt64 = kMaxInt64 + 1ULL;
+    if (!bIsSigned) {
+      if (!unsigned_val.IsValid() && val64 <= kMaxInt64) {
+        wide_int_ = static_cast<int64_t>(val64);
+      }
+    } else if (bNegative) {
+      if (val64 > static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) +
+                      1ULL &&
+          val64 <= kAbsMinInt64) {
+        wide_int_ = val64 == kAbsMinInt64 ? std::numeric_limits<int64_t>::min()
+                                          : -static_cast<int64_t>(val64);
+      }
+    } else if (val64 >
+                   static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) &&
+               val64 <= kMaxInt64) {
+      wide_int_ = static_cast<int64_t>(val64);
+    }
   }
 
   uint32_t uValue = unsigned_val.ValueOrDefault(0);
@@ -171,6 +214,21 @@ int32_t FX_Number::GetSigned() const {
     return std::get<int32_t>(value_);
   }
   return pdfium::saturated_cast<int32_t>(std::get<float>(value_));
+}
+
+int64_t FX_Number::GetSigned64() const {
+  // EmbedPDF(baidu-large-file-64bit): return full 64-bit integer when present,
+  // and preserve unsigned uint32_t values > INT32_MAX as positive int64_t.
+  if (wide_int_.has_value()) {
+    return *wide_int_;
+  }
+  if (std::holds_alternative<uint32_t>(value_)) {
+    return static_cast<int64_t>(std::get<uint32_t>(value_));
+  }
+  if (std::holds_alternative<int32_t>(value_)) {
+    return static_cast<int64_t>(std::get<int32_t>(value_));
+  }
+  return pdfium::saturated_cast<int64_t>(std::get<float>(value_));
 }
 
 float FX_Number::GetFloat() const {

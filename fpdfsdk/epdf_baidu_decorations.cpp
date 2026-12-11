@@ -22,11 +22,14 @@
 #include "core/fpdfapi/page/cpdf_image.h"
 #include "core/fpdfapi/page/cpdf_page.h"
 #include "core/fpdfapi/parser/cpdf_array.h"
+#include "core/fpdfapi/parser/cpdf_base_document.h"
 #include "core/fpdfapi/parser/cpdf_dictionary.h"
 #include "core/fpdfapi/parser/cpdf_document.h"
 #include "core/fpdfapi/parser/cpdf_document_view_scope.h"
+#include "core/fpdfapi/parser/cpdf_layer_document.h"
 #include "core/fpdfapi/parser/cpdf_name.h"
 #include "core/fpdfapi/parser/cpdf_number.h"
+#include "core/fpdfapi/parser/cpdf_parser.h"
 #include "core/fpdfapi/parser/cpdf_reference.h"
 #include "core/fpdfapi/parser/cpdf_stream.h"
 #include "core/fpdfapi/parser/cpdf_stream_acc.h"
@@ -59,6 +62,61 @@ using epdf_baidu::JsonValue;
 constexpr char kBaiduPieceInfoKey[] = "EPDFBaiduDecoration";
 constexpr char kAdbePieceInfoKey[] = "ADBE_CompoundType";
 constexpr double kPi = 3.14159265358979323846;
+
+RetainPtr<const CPDF_Object> FindResidentIndirectObject(
+    const CPDF_Document* pdf_doc,
+    uint32_t objnum) {
+  if (!pdf_doc || !objnum) {
+    return nullptr;
+  }
+  if (const CPDF_LayerDocument* layer =
+          CPDF_LayerDocument::FromDocument(pdf_doc)) {
+    if (RetainPtr<CPDF_Object> local = layer->FindLayerVersion(objnum)) {
+      return local;
+    }
+    const CPDF_BaseDocument* base = layer->GetBaseDocument();
+    return base ? base->GetIndirectObject(objnum) : nullptr;
+  }
+  return pdf_doc->GetIndirectObject(objnum);
+}
+
+RetainPtr<const CPDF_Dictionary> ResolveDecorationFormXObjectDict(
+    CPDF_Document* pdf_doc,
+    const CPDF_Dictionary* xobj_dict,
+    ByteStringView key) {
+  if (!pdf_doc || !xobj_dict) {
+    return nullptr;
+  }
+  RetainPtr<const CPDF_Object> raw = xobj_dict->GetObjectFor(key);
+  if (!raw) {
+    return nullptr;
+  }
+  const CPDF_Reference* ref = raw->AsReference();
+  if (!ref) {
+    return raw->GetDict();
+  }
+  const uint32_t objnum = ref->GetRefObjNum();
+  if (RetainPtr<const CPDF_Object> resident =
+          FindResidentIndirectObject(pdf_doc, objnum)) {
+    return resident->GetDict();
+  }
+  if (CPDF_Parser* parser = pdf_doc->GetParser()) {
+    RetainPtr<const CPDF_Dictionary> peeked;
+    switch (parser->PeekIndirectObjectHeaderDict(objnum, &peeked)) {
+      case CPDF_Parser::HeaderPeekStatus::kNotFound:
+        return nullptr;
+      case CPDF_Parser::HeaderPeekStatus::kDictionary:
+        if (!peeked || peeked->GetNameFor("Subtype") != "Form" ||
+            !peeked->KeyExist("PieceInfo")) {
+          return nullptr;
+        }
+        break;
+      case CPDF_Parser::HeaderPeekStatus::kCompressedOrNonDict:
+        break;
+    }
+  }
+  return xobj_dict->GetDictFor(key);
+}
 
 void WriteNum(std::ostringstream& os, float v) {
   if (std::fabs(v) < 1e-4f) {
@@ -553,6 +611,7 @@ struct BlockInfo {
 };
 
 void ScanPageDecorationBlocks(
+    CPDF_Document* pdf_doc,
     const std::string& content,
     const CPDF_Dictionary* xobj_dict,
     std::vector<ContentRange>* out_ranges,
@@ -591,8 +650,8 @@ void ScanPageDecorationBlocks(
           stack.back().first_xobj = xname;
         }
       } else if (xobj_dict) {
-        RetainPtr<const CPDF_Dictionary> form =
-            xobj_dict->GetDictFor(xname.c_str());
+        RetainPtr<const CPDF_Dictionary> form = ResolveDecorationFormXObjectDict(
+            pdf_doc, xobj_dict, xname.c_str());
         std::optional<ParsedXObjectDecoration> deco =
             InspectFormXObjectDecoration(form.Get());
         if (deco.has_value()) {
@@ -618,8 +677,9 @@ void ScanPageDecorationBlocks(
       std::string xobj_name = frame.first_xobj;
       std::optional<ParsedXObjectDecoration> xdeco;
       if (xobj_dict && !xobj_name.empty()) {
-        xdeco = InspectFormXObjectDecoration(
-            xobj_dict->GetDictFor(xobj_name.c_str()).Get());
+        RetainPtr<const CPDF_Dictionary> form = ResolveDecorationFormXObjectDict(
+            pdf_doc, xobj_dict, xobj_name.c_str());
+        xdeco = InspectFormXObjectDecoration(form.Get());
       }
       if (xdeco.has_value()) {
         // If wrapped inside an outer /OC ... BDC ... EMC directly around /Artifact,
@@ -1579,7 +1639,8 @@ EPDFBaidu_PageListDecorationsToOwnedBuffer(FPDF_DOCUMENT doc,
 
   std::vector<ContentRange> ranges;
   std::set<std::string> seen_xobjs;
-  ScanPageDecorationBlocks(content, xobj_dict.Get(), &ranges, &seen_xobjs);
+  ScanPageDecorationBlocks(pdf_doc, content, xobj_dict.Get(), &ranges,
+                           &seen_xobjs);
 
   std::ostringstream os;
   os << '[';
@@ -1592,8 +1653,8 @@ EPDFBaidu_PageListDecorationsToOwnedBuffer(FPDF_DOCUMENT doc,
   };
   for (const auto& r : ranges) {
     if (!r.xobj_name.empty() && xobj_dict) {
-      RetainPtr<const CPDF_Dictionary> form =
-          xobj_dict->GetDictFor(r.xobj_name.c_str());
+      RetainPtr<const CPDF_Dictionary> form = ResolveDecorationFormXObjectDict(
+          pdf_doc, xobj_dict.Get(), r.xobj_name.c_str());
       if (auto deco = InspectFormXObjectDecoration(form.Get())) {
         emit_sep();
         os << "{\"kind\":";
@@ -1658,8 +1719,8 @@ EPDFBaidu_PageListDecorationsShallowToOwnedBuffer(FPDF_DOCUMENT doc,
   if (xobj_dict) {
     CPDF_DictionaryLocker locker(xobj_dict);
     for (const auto& kv : locker) {
-      RetainPtr<const CPDF_Dictionary> form =
-          xobj_dict->GetDictFor(kv.first.AsStringView());
+      RetainPtr<const CPDF_Dictionary> form = ResolveDecorationFormXObjectDict(
+          pdf_doc, xobj_dict.Get(), kv.first.AsStringView());
       if (auto deco = InspectFormXObjectDecoration(form.Get())) {
         if (!first) {
           os << ',';
@@ -1765,8 +1826,8 @@ EPDFBaidu_PageSetDecorations(FPDF_DOCUMENT doc,
     std::vector<ContentRange> all_ranges;
     std::set<std::string> seen_xobjs;
     if (!as_content) {
-      ScanPageDecorationBlocks(raw_content, xobj_dict.Get(), &all_ranges,
-                               &seen_xobjs);
+      ScanPageDecorationBlocks(pdf_doc, raw_content, xobj_dict.Get(),
+                               &all_ranges, &seen_xobjs);
     }
     std::vector<ContentRange> to_strip;
     std::vector<std::string> candidate_xobjs;
@@ -1898,7 +1959,7 @@ EPDFBaidu_PageRemoveDecorations(FPDF_DOCUMENT doc,
     const std::string raw_content = ReadPageContentsBytes(page_dict.Get());
     std::vector<ContentRange> all_ranges;
     std::set<std::string> seen_xobjs;
-    ScanPageDecorationBlocks(raw_content, ro_xobj.Get(), &all_ranges,
+    ScanPageDecorationBlocks(pdf_doc, raw_content, ro_xobj.Get(), &all_ranges,
                              &seen_xobjs);
     std::vector<ContentRange> to_strip;
     std::vector<std::string> candidate_xobjs;

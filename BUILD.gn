@@ -209,6 +209,7 @@ source_set("pdfium_public_headers_impl") {
     "public/epdf_baidu_attachment.h",
     "public/epdf_baidu_decorations.h",
     "public/epdf_baidu_edit.h",
+    "public/epdf_baidu_file.h",
     "public/epdf_baidu_font.h",
     "public/epdf_baidu_image.h",
     "public/epdf_baidu_ppo.h",

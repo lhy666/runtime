@@ -16,12 +16,17 @@ class CPDF_Number final : public CPDF_Object {
  public:
   CONSTRUCT_VIA_MAKE_RETAIN;
 
+  // EmbedPDF(baidu-large-file-64bit): construct wide 64-bit PDF numbers.
+  static RetainPtr<CPDF_Number> FromInt64(int64_t value);
+
   // CPDF_Object:
   Type GetType() const override;
   RetainPtr<CPDF_Object> Clone() const override;
   ByteString GetString() const override;
   float GetNumber() const override;
   int GetInteger() const override;
+  // EmbedPDF(baidu-large-file-64bit): exact 64-bit integer accessor.
+  int64_t GetInteger64() const override;
   void SetString(const ByteString& str) override;
   CPDF_Number* AsMutableNumber() override;
   // EmbedPDF(save-generations): writers carry the write context.
@@ -37,6 +42,7 @@ class CPDF_Number final : public CPDF_Object {
   explicit CPDF_Number(int value);
   explicit CPDF_Number(float value);
   explicit CPDF_Number(ByteStringView str);
+  explicit CPDF_Number(const FX_Number& number);
   ~CPDF_Number() override;
 
   FX_Number number_;

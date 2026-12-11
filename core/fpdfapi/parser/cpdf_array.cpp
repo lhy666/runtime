@@ -196,6 +196,14 @@ int CPDF_Array::GetIntegerAt(size_t index) const {
   return objects_[index]->GetInteger();
 }
 
+// EmbedPDF(baidu-large-file-64bit): 64-bit integer array element getter.
+int64_t CPDF_Array::GetInteger64At(size_t index) const {
+  if (index >= objects_.size()) {
+    return 0;
+  }
+  return objects_[index]->GetInteger64();
+}
+
 float CPDF_Array::GetFloatAt(size_t index) const {
   if (index >= objects_.size()) {
     return 0;

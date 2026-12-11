@@ -130,6 +130,11 @@ int CPDF_Object::GetInteger() const {
   return 0;
 }
 
+// EmbedPDF(baidu-large-file-64bit): 64-bit integer default returns 0.
+int64_t CPDF_Object::GetInteger64() const {
+  return 0;
+}
+
 RetainPtr<const CPDF_Dictionary> CPDF_Object::GetDict() const {
   return pdfium::WrapRetain(GetDictInternal());
 }
