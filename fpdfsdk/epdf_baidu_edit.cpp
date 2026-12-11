@@ -330,7 +330,23 @@ EPDFBaidu_FontCanEncodeText(FPDF_FONT font, FPDF_WIDESTRING text) {
       continue;
     }
     if (!FontHasUsableGlyphForCodePoint(cpdf_font, cp)) {
-      return 0;
+      if (cpdf_font->IsEmbedded() || cpdf_font->IsType3Font()) {
+        return 0;
+      }
+      static constexpr float kPos = 0.0f;
+      std::vector<TextCharPos> pos = cpdf_font->GetCharPosList(
+          pdfium::span_from_ref(char_code), pdfium::span_from_ref(kPos), 1.0f);
+      const bool has_fallback_glyph =
+          !pos.empty() && pos[0].glyph_index_ > 0 &&
+          pos[0].glyph_index_ != static_cast<uint32_t>(-1) &&
+          (pos[0].fallback_font_position_ == -1 ||
+           cpdf_font->GetFontFallback(pos[0].fallback_font_position_) !=
+               nullptr);
+      const bool has_unembedded_cid_width =
+          cpdf_font->IsCIDFont() && cpdf_font->GetCharWidth(char_code) > 0;
+      if (!has_fallback_glyph && !has_unembedded_cid_width) {
+        return 0;
+      }
     }
     WideString decoded = cpdf_font->UnicodeFromCharCode(char_code);
     if (FirstScalarOf(decoded) != cp) {

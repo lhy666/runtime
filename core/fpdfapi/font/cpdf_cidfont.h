@@ -109,6 +109,9 @@ class CPDF_CIDFont final : public CPDF_Font {
   std::vector<int> width_list_;
   std::vector<int> vert_metrics_;
   std::array<FX_RECT, 256> char_bbox_;
+  // EmbedPDF(baidu-unembedded-cid-bbox): guard metric fallback until Load() has
+  // finished probing raw char boxes in CheckFontMetrics().
+  bool metrics_checked_ = false;
 };
 
 #endif  // CORE_FPDFAPI_FONT_CPDF_CIDFONT_H_

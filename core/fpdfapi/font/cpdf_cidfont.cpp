@@ -34,8 +34,11 @@
 #include "core/fxcrt/span_util.h"
 #include "core/fxcrt/stl_util.h"
 #include "core/fxcrt/to_underlying.h"
+#include "core/fxcrt/utf16.h"
 #include "core/fxge/cfx_cttgsubtable.h"
+#include "core/fxge/cfx_fontregistry.h"
 #include "core/fxge/fx_font.h"
+#include "core/fxge/fx_fontencoding.h"
 
 namespace {
 
@@ -518,6 +521,9 @@ bool CPDF_CIDFont::Load() {
   }
 
   CheckFontMetrics();
+  // EmbedPDF(baidu-unembedded-cid-bbox): allow metric fallback after Load()
+  // finishes probing raw font boxes.
+  metrics_checked_ = true;
   if (IsVertWriting()) {
     RetainPtr<const CPDF_Array> pWidth2Array = pCIDFontDict->GetArrayFor("W2");
     if (pWidth2Array) {
@@ -541,7 +547,11 @@ bool CPDF_CIDFont::Load() {
 }
 
 FX_RECT CPDF_CIDFont::GetCharBBox(uint32_t charcode) {
-  if (charcode < 256 && char_bbox_[charcode].right != -1) {
+  // EmbedPDF(baidu-unembedded-cid-bbox): skip uninitialized cache reads during
+  // CheckFontMetrics() and synthesize bounds for unembedded CID glyphs lacking
+  // an embedded or fallback face outline so single-char text objects keep a
+  // non-empty bounding box in CPDF_TextObject and CPDF_TextPage.
+  if (metrics_checked_ && charcode < 256 && char_bbox_[charcode].right != -1) {
     return char_bbox_[charcode];
   }
   bool bVert = false;
@@ -551,7 +561,11 @@ FX_RECT CPDF_CIDFont::GetCharBBox(uint32_t charcode) {
   if (maybe_rect.has_value()) {
     rect = maybe_rect.value();
   }
-  if (!font_file_ && charset_ == CIDSet::kJapan1) {
+  const bool has_face_bbox =
+      maybe_rect.has_value() &&
+      (rect.left != rect.right || rect.top != rect.bottom);
+  bool cacheable_face_bbox = has_face_bbox;
+  if (has_face_bbox && !font_file_ && charset_ == CIDSet::kJapan1) {
     uint16_t cid = CIDFromCharCode(charcode);
     const CIDTransform* pTransform = GetCIDTransform(cid);
     if (pTransform && !bVert) {
@@ -564,7 +578,92 @@ FX_RECT CPDF_CIDFont::GetCharBBox(uint32_t charcode) {
       rect = matrix.TransformRect(CFX_FloatRect(rect)).GetOuterRect();
     }
   }
-  if (charcode < 256) {
+  // EmbedPDF(baidu-unembedded-cid-bbox): synthesize bounds from registered fallbacks or CID metrics for non-whitespace glyphs.
+  if (!has_face_bbox && metrics_checked_ && !IsEmbedded() &&
+      charcode != CPDF_Font::kInvalidCharCode) {
+    WideString unicode = UnicodeFromCharCode(charcode);
+    const auto is_space_or_ctrl = [](wchar_t ch) {
+      return ch <= 0x20 || ch == 0x007F || ch == 0x00A0 || ch == 0x3000 ||
+             ch == 0xFEFF;
+    };
+    const bool whitespace_only =
+        (!unicode.IsEmpty() &&
+         std::all_of(unicode.begin(), unicode.end(), is_space_or_ctrl)) ||
+        (unicode.IsEmpty() && charcode <= 0x20);
+    if (!whitespace_only && !unicode.IsEmpty()) {
+      uint32_t cp = static_cast<uint32_t>(unicode[0]);
+      if (unicode.GetLength() >= 2 && pdfium::IsHighSurrogate(unicode[0]) &&
+          pdfium::IsLowSurrogate(unicode[1])) {
+        cp = pdfium::SurrogatePair(unicode[0], unicode[1]).ToCodePoint();
+      }
+      CFX_Font* fb = nullptr;
+      int fb_gid = 0;
+      for (const auto& candidate : font_fallbacks_) {
+        if (candidate && candidate->GetFace()) {
+          const int gid = candidate->GetCharIndex(cp);
+          if (gid > 0) {
+            fb = candidate.get();
+            fb_gid = gid;
+            break;
+          }
+        }
+      }
+      if (!fb) {
+        FX_SAFE_INT32 safe_weight = stem_v_;
+        safe_weight *= 5;
+        const int weight =
+            safe_weight.ValueOrDefault(pdfium::kFontWeightNormal);
+        if (auto font_id = CFX_FontRegistry::FindFallbackFont(
+                cp, weight, italic_angle_ != 0)) {
+          std::unique_ptr<CFX_Font> created =
+              CFX_FontRegistry::CreateFont(*font_id);
+          if (created && created->GetFace()) {
+            created->GetFace()->SelectCharMap(fxge::FontEncoding::kUnicode);
+            const int gid = created->GetCharIndex(cp);
+            if (gid > 0) {
+              fb = created.get();
+              fb_gid = gid;
+              font_fallbacks_.push_back(std::move(created));
+            }
+          }
+        }
+      }
+      if (fb && fb_gid > 0) {
+        std::optional<FX_RECT> fb_rect =
+            fb->GetCharBBox(cp, static_cast<uint32_t>(fb_gid));
+        if (fb_rect.has_value() &&
+            (fb_rect->left != fb_rect->right ||
+             fb_rect->top != fb_rect->bottom)) {
+          rect = *fb_rect;
+          cacheable_face_bbox = true;
+        }
+      }
+      if (rect.left == rect.right && rect.top == rect.bottom) {
+        int width = GetCharWidth(charcode);
+        if (width <= 0 && IsVertWriting()) {
+          width = std::abs(
+              static_cast<int>(GetVertWidth(CIDFromCharCode(charcode))));
+        }
+        if (width > 0) {
+          int top =
+              ascent_ != 0 ? ascent_
+                           : (font_bbox_.top != 0 ? font_bbox_.top : 880);
+          int bottom = descent_ != 0
+                           ? descent_
+                           : (font_bbox_.bottom != 0 ? font_bbox_.bottom : -120);
+          if (top < bottom) {
+            std::swap(top, bottom);
+          }
+          if (top == bottom) {
+            top = 880;
+            bottom = -120;
+          }
+          rect = FX_RECT(0, top, width, bottom);
+        }
+      }
+    }
+  }
+  if (metrics_checked_ && cacheable_face_bbox && charcode < 256) {
     char_bbox_[charcode] = rect;
   }
   return rect;
@@ -900,6 +999,9 @@ void CPDF_CIDFont::LoadGB2312() {
     LoadSubstFace();
   }
   CheckFontMetrics();
+  // EmbedPDF(baidu-unembedded-cid-bbox): allow metric fallback after LoadGB2312()
+  // finishes probing raw font boxes.
+  metrics_checked_ = true;
   ansi_widths_fixed_ = true;
 }
 

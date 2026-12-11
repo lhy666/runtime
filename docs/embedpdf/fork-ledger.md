@@ -717,3 +717,10 @@ goes in our `public/epdf_<name>.h`, never in upstream's header. The implementati
 **Where.** `core/fxcrt/BUILD.gn`, `core/fxcrt/epdf_baidu_icu_search.{h,cpp}`, `public/epdf_baidu_search.h`, `fpdfsdk/epdf_baidu_search.cpp`.
 **Guarded by.** Wave 5 ICU full-text/regex search and effective font-size geometry tests.
 **When upstream touches this.** Keep `EPDFBaidu_TextGetPageGeometry` additive (never altering `EPDFText_GetPageGeometry`) and keep `//third_party/icu:icui18n` linked cleanly under WASM stub data.
+
+### baidu-unembedded-cid-bbox
+**Rule.** When an unembedded `CPDF_CIDFont` lacks an embedded or builtin glyph bbox after `CheckFontMetrics()`, resolve non-whitespace glyphs via registered `CFX_FontRegistry` fallback faces first and otherwise synthesize `FX_RECT(0, top, width, bottom)` from `/W`/`/DW` and `/Ascent`/`/Descent`/`/FontBBox` without locking `char_bbox_` cache.
+**Why.** Prevents single-character unembedded CID text objects (such as CJK form labels) from collapsing to zero width and being discarded by `CPDF_TextPage::ProcessTransformedTextObjects()`.
+**Where.** `core/fpdfapi/font/cpdf_cidfont.{h,cpp}`.
+**Guarded by.** `fpdfsdk/epdf_baidu_cidfont_embeddertest.cpp` and `packages/engine/main/test/text-edit-unembedded-cid.test.ts`.
+**When upstream touches this.** Keep `metrics_checked_` guarding `CheckFontMetrics()`, keep whitespace glyphs empty, and keep synthetic metric boxes uncached in `char_bbox_`.
