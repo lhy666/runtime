@@ -459,7 +459,8 @@ TEST_F(EPDFBaiduLargeFileEmbedderTest, TenPointFiveGiBXRefStreamAutoSwitch) {
 
   const std::string delta_bytes = ReadWholeFile(delta_path);
   EXPECT_NE(delta_bytes.find("/Type/XRef/W[0 8 2]"), std::string::npos);
-  EXPECT_EQ(delta_bytes.find("xref\r\n"), std::string::npos);
+  // Leading newline avoids matching the trailing `startxref\r\n` token.
+  EXPECT_EQ(delta_bytes.find("\nxref\r\n"), std::string::npos);
 
   ASSERT_TRUE(EPDFBaidu_SaveLayerDeltaToPathEx(
       layer.get(), combined_path.c_str(), /*append=*/true, &save_status,
@@ -490,11 +491,17 @@ TEST_F(EPDFBaiduLargeFileEmbedderTest, TenPointFiveGiBXRefStreamAutoSwitch) {
   blank_page.reset();
 
   auto write_stream = pdfium::MakeRetain<StringArchiveWriteStream>();
-  CPDF_Creator creator(CPDFDocumentFromFPDFDocument(small_doc.get()),
-                       write_stream);
-  creator.SetNotionalStartOffsetForTesting(10000000000LL);
-  ASSERT_TRUE(creator.Create(CPDF_Creator::CreateFlags::kNoOriginal, 15));
-  EXPECT_GT(creator.xref_start(), 9999999999LL);
+  FX_FILESIZE xref_start = 0;
+  {
+    // FileBufferArchive flushes into |write_stream| when the creator is
+    // destroyed, so inspect the bytes only after this scope ends.
+    CPDF_Creator creator(CPDFDocumentFromFPDFDocument(small_doc.get()),
+                         write_stream);
+    creator.SetNotionalStartOffsetForTesting(10000000000LL);
+    ASSERT_TRUE(creator.Create(CPDF_Creator::CreateFlags::kNoOriginal, 15));
+    xref_start = creator.xref_start();
+  }
+  EXPECT_GT(xref_start, 9999999999LL);
   EXPECT_NE(write_stream->data().find("/Type/XRef/W[1 8 2]/Index[0 "),
             std::string::npos);
 }
