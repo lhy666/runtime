@@ -1398,13 +1398,7 @@ class CoordinatorCore final {
                       uint64_t* out_length) {
     std::unique_lock<std::mutex> lock(mutex_);
     ++active_waiters_;
-    struct WaiterGuard {
-      CoordinatorCore* self;
-      ~WaiterGuard() {
-        --self->active_waiters_;
-        self->destroy_cv_.notify_all();
-      }
-    } guard{this};
+    WaiterGuard guard(this);
 
     while (true) {
       if (aborted_) {
@@ -1620,6 +1614,22 @@ class CoordinatorCore final {
   }
 
  private:
+  class WaiterGuard final {
+   public:
+    explicit WaiterGuard(CoordinatorCore* core) : self_(core) {}
+    WaiterGuard(const WaiterGuard&) = delete;
+    WaiterGuard& operator=(const WaiterGuard&) = delete;
+    ~WaiterGuard() {
+      if (self_) {
+        --self_->active_waiters_;
+        self_->destroy_cv_.notify_all();
+      }
+    }
+
+   private:
+    CoordinatorCore* self_ = nullptr;
+  };
+
   struct FetchRequest {
     uint64_t id = 0;
     uint64_t offset = 0;
