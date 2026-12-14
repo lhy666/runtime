@@ -7,6 +7,7 @@
 // streams (10.5 GiB), and EPDFBaidu_SigDigestPathRange.
 
 #include "public/epdf_baidu_file.h"
+#include "public/epdf_baidu_range.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -15,6 +16,7 @@
 #include <algorithm>
 #include <array>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "build/build_config.h"
@@ -504,6 +506,203 @@ TEST_F(EPDFBaiduLargeFileEmbedderTest, TenPointFiveGiBXRefStreamAutoSwitch) {
   EXPECT_GT(xref_start, 9999999999LL);
   EXPECT_NE(write_stream->data().find("/Type/XRef/W[1 8 2]/Index[0 "),
             std::string::npos);
+}
+
+TEST_F(EPDFBaiduLargeFileEmbedderTest, RangeStream5GiBOnDemandAndProber) {
+  ScopedTempDir tmp;
+  ASSERT_TRUE(tmp.IsValid());
+
+  const std::string source_path = tmp.Child("source_5g.pdf");
+  const std::string cache_path = tmp.Child("cache_5g.bin");
+
+  // Realistic 5 GiB 2-page PDF: header + catalog + pages + page 0 at offset 0,
+  // a 5 GiB un-fetched payload object in the middle, and page 1 + xref > 5 GiB.
+  std::vector<uint64_t> offsets(8, 0);
+  uint64_t file_size = 0;
+  {
+    int wfd = open(source_path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+    ASSERT_GE(wfd, 0);
+    std::string head = "%PDF-1.5\n%\xe2\xe3\xcf\xd3\n";
+    offsets[1] = head.size();
+    head += "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n";
+    offsets[2] = head.size();
+    head += "2 0 obj\n<< /Type /Pages /Kids [3 0 R 6 0 R] /Count 2 >>\nendobj\n";
+    offsets[3] = head.size();
+    head +=
+        "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+        "/Contents 4 0 R >>\nendobj\n";
+    offsets[4] = head.size();
+    head += "4 0 obj\n<< /Length 0 >>\nstream\n\nendstream\nendobj\n";
+    offsets[5] = head.size();
+    head += "5 0 obj\n<< /Length ";
+    const uint64_t gap_len = kFiveGiB;
+    head += std::to_string(gap_len) + " >>\nstream\n";
+    ASSERT_TRUE(WriteAllAt(wfd, 0, head.data(), head.size()));
+
+    uint64_t tail_start = head.size() + gap_len;
+    std::string tail = "\nendstream\nendobj\n";
+    offsets[6] = tail_start + tail.size();
+    tail +=
+        "6 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+        "/Contents 7 0 R >>\nendobj\n";
+    offsets[7] = tail_start + tail.size();
+    tail += "7 0 obj\n<< /Length 0 >>\nstream\n\nendstream\nendobj\n";
+    const uint64_t xref_offset = tail_start + tail.size();
+    tail += "xref\r\n0 8\r\n0000000000 65535 f\r\n";
+    for (int id = 1; id <= 7; ++id) {
+      tail += Format10Digit(offsets[id]) + " 00000 n\r\n";
+    }
+    tail += "trailer\r\n<< /Size 8 /Root 1 0 R >>\r\nstartxref\r\n";
+    tail += std::to_string(xref_offset) + "\r\n%%EOF\r\n";
+    ASSERT_TRUE(WriteAllAt(wfd, static_cast<off_t>(tail_start), tail.data(),
+                           tail.size()));
+    file_size = tail_start + tail.size();
+    close(wfd);
+  }
+  ASSERT_GT(file_size, 0xFFFFFFFFULL);
+
+  int src_fd = open(source_path.c_str(), O_RDONLY);
+  ASSERT_GE(src_fd, 0);
+
+  constexpr unsigned int kChunkSize = 65536;
+  FPDF_BOOL already_populated = 1;
+  void* coordinator = EPDFBaidu_RangeCoordinatorCreate(
+      cache_path.c_str(), file_size, kChunkSize, &already_populated);
+  ASSERT_TRUE(coordinator);
+  EXPECT_FALSE(already_populated);
+
+  void* stream = EPDFBaidu_RangeStreamCreate(coordinator);
+  ASSERT_TRUE(stream);
+
+  auto feed_range = [&](uint64_t off, uint64_t len) {
+    uint64_t aligned_start = (off / kChunkSize) * kChunkSize;
+    uint64_t end = (std::min)(file_size, off + len);
+    uint64_t aligned_end =
+        (std::min)(file_size, ((end - 1) / kChunkSize + 1) * kChunkSize);
+    size_t read_len = static_cast<size_t>(aligned_end - aligned_start);
+    std::vector<uint8_t> buf(read_len, 0);
+    ssize_t n = pread(src_fd, buf.data(), buf.size(),
+                      static_cast<off_t>(aligned_start));
+    ASSERT_GT(n, 0);
+    ASSERT_TRUE(EPDFBaidu_RangeCoordinatorWriteRange(
+        coordinator, aligned_start, buf.data(),
+        static_cast<unsigned int>(buf.size())));
+  };
+
+  // Seed header + tail so the non-blocking 64-bit prober can advance through
+  // need_ranges -> ready without blocking.
+  void* prober = EPDFBaidu_RangeProberCreateFromStream(stream, nullptr);
+  ASSERT_TRUE(prober);
+  feed_range(0, kChunkSize);
+  feed_range(file_size - (std::min<uint64_t>)(file_size, kChunkSize), kChunkSize);
+
+  std::string final_status;
+  std::string last_json;
+  for (int round = 0; round < 16; ++round) {
+    unsigned long out_size = 0;
+    void* json_buf = EPDFBaidu_RangeProberAdvanceToOwnedBuffer(
+        prober, EPDF_BAIDU_RANGE_MODE_OPEN, nullptr, 0, 8, &out_size);
+    ASSERT_TRUE(json_buf);
+    std::string json(static_cast<const char*>(json_buf), out_size);
+    EPDF_FreeBuffer(json_buf);
+    last_json = json;
+
+    if (json.find("\"status\":\"ready\"") != std::string::npos) {
+      final_status = "ready";
+      EXPECT_NE(json.find("\"pageCount\":2"), std::string::npos);
+      break;
+    }
+    EXPECT_NE(json.find("\"status\":\"need_ranges\""), std::string::npos)
+        << "round=" << round << " json=" << json;
+    bool fed_any = false;
+    // Feed requested offsets (naive parse of {"offset":N,"length":M})
+    size_t pos = 0;
+    while ((pos = json.find("\"offset\":", pos)) != std::string::npos) {
+      pos += 9;
+      uint64_t off = std::strtoull(json.c_str() + pos, nullptr, 10);
+      size_t len_pos = json.find("\"length\":", pos);
+      ASSERT_NE(len_pos, std::string::npos);
+      uint64_t len = std::strtoull(json.c_str() + len_pos + 9, nullptr, 10);
+      feed_range(off, len);
+      fed_any = true;
+    }
+    ASSERT_TRUE(fed_any) << "round=" << round << " empty ranges json=" << json;
+  }
+  EXPECT_EQ("ready", final_status) << "last_json=" << last_json;
+  EPDFBaidu_RangeProberDestroy(prober);
+
+  // Start background waiter/fetcher thread to serve any on-demand misses
+  // during base + custom document load.
+  uint64_t fetched_bytes = 0;
+  std::thread fetcher([&]() {
+    uint64_t req_id = 0;
+    uint64_t req_off = 0;
+    uint64_t req_len = 0;
+    while (EPDFBaidu_RangeCoordinatorWaitForRequest(coordinator, &req_id,
+                                                  &req_off, &req_len)) {
+      std::vector<uint8_t> buf(static_cast<size_t>(req_len), 0);
+      ssize_t n =
+          pread(src_fd, buf.data(), buf.size(), static_cast<off_t>(req_off));
+      if (n > 0) {
+        fetched_bytes += static_cast<uint64_t>(buf.size());
+        EPDFBaidu_RangeCoordinatorWriteRange(
+            coordinator, req_off, buf.data(),
+            static_cast<unsigned int>(buf.size()));
+      } else {
+        EPDFBaidu_RangeCoordinatorFailRequest(
+            coordinator, req_id, EPDF_BAIDU_RANGE_ERR_IO, 0);
+      }
+    }
+  });
+
+  ScopedFPDFDocument custom_doc(
+      EPDFBaidu_LoadCustomDocumentFromRangeStream(stream, nullptr));
+  ASSERT_TRUE(custom_doc);
+  EXPECT_EQ(2, FPDF_GetPageCount(custom_doc.get()));
+  {
+    ScopedFPDFPage page0(FPDF_LoadPage(custom_doc.get(), 0));
+    ASSERT_TRUE(page0);
+    ScopedFPDFPage page1(FPDF_LoadPage(custom_doc.get(), 1));
+    ASSERT_TRUE(page1);
+  }
+  custom_doc.reset();
+
+  EPDF_BASE_DOCUMENT base =
+      EPDFBaidu_LoadBaseDocumentFromRangeStream(stream, nullptr);
+  ASSERT_TRUE(base);
+  EPDFLayerOpenStatus open_status = EPDFLayerOpenStatus_kOpenFailed;
+  ScopedFPDFDocument layer(
+      EPDFLayer_OpenLayer(base, nullptr, nullptr, &open_status));
+  ASSERT_TRUE(layer);
+  EXPECT_EQ(EPDFLayerOpenStatus_kSuccess, open_status);
+  EXPECT_EQ(2, FPDF_GetPageCount(layer.get()));
+  layer.reset();
+  EPDF_ReleaseBaseDocument(base);
+
+  uint64_t cached_chunks = 0;
+  uint64_t total_chunks = 0;
+  EPDFBaidu_RangeCoordinatorGetCachedStats(coordinator, &cached_chunks,
+                                           &total_chunks);
+  EXPECT_GT(cached_chunks, 0ULL);
+  EXPECT_LT(cached_chunks * kChunkSize, 16ULL * 1024ULL * 1024ULL);
+  EXPECT_LT(fetched_bytes, 16ULL * 1024ULL * 1024ULL);
+
+  // Kept-only mode rejects uncached reads without blocking.
+  EPDFBaidu_RangeCoordinatorSetKeptOnlyMode(coordinator, 1);
+  std::array<uint8_t, 64> tmp_buf{};
+  EXPECT_FALSE(EPDFBaidu_RangeCoordinatorReadCached(
+      coordinator, kFiveGiB / 2, tmp_buf.data(), tmp_buf.size()));
+
+  EPDFBaidu_RangeCoordinatorAbort(coordinator, EPDF_BAIDU_RANGE_ERR_ABORTED);
+  fetcher.join();
+
+  int http_status = 0;
+  EXPECT_EQ(EPDF_BAIDU_RANGE_ERR_ABORTED,
+            EPDFBaidu_RangeCoordinatorConsumeError(coordinator, &http_status));
+
+  EPDFBaidu_RangeStreamDestroy(stream);
+  EPDFBaidu_RangeCoordinatorDestroy(coordinator);
+  close(src_fd);
 }
 
 #endif  // defined(ARCH_CPU_64_BITS) && BUILDFLAG(IS_POSIX)

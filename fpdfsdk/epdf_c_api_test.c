@@ -305,10 +305,27 @@ int CheckEmbedPDFCApi(void) {
 
   // epdf_baidu_range.h
   CHK(EPDFBaidu_DocumentResetReadErrors);
+  CHK(EPDFBaidu_LoadBaseDocumentFromRangeStream);
+  CHK(EPDFBaidu_LoadCustomDocumentFromRangeStream);
   CHK(EPDFBaidu_ProbeSignatureFieldsShallowToOwnedBuffer);
+  CHK(EPDFBaidu_RangeCoordinatorAbort);
+  CHK(EPDFBaidu_RangeCoordinatorConsumeError);
+  CHK(EPDFBaidu_RangeCoordinatorCreate);
+  CHK(EPDFBaidu_RangeCoordinatorDestroy);
+  CHK(EPDFBaidu_RangeCoordinatorFailRequest);
+  CHK(EPDFBaidu_RangeCoordinatorGetCachedStats);
+  CHK(EPDFBaidu_RangeCoordinatorGetMissingRangesToOwnedBuffer);
+  CHK(EPDFBaidu_RangeCoordinatorIsRangeCached);
+  CHK(EPDFBaidu_RangeCoordinatorReadCached);
+  CHK(EPDFBaidu_RangeCoordinatorSetKeptOnlyMode);
+  CHK(EPDFBaidu_RangeCoordinatorWaitForRequest);
+  CHK(EPDFBaidu_RangeCoordinatorWriteRange);
   CHK(EPDFBaidu_RangeProberAdvanceToOwnedBuffer);
   CHK(EPDFBaidu_RangeProberCreate);
+  CHK(EPDFBaidu_RangeProberCreateFromStream);
   CHK(EPDFBaidu_RangeProberDestroy);
+  CHK(EPDFBaidu_RangeStreamCreate);
+  CHK(EPDFBaidu_RangeStreamDestroy);
 
   // epdf_baidu_search.h
   CHK(EPDFBaidu_SearchPageToOwnedBuffer);
