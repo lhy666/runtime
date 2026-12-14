@@ -8,12 +8,14 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <algorithm>
 #include <array>
 #include <functional>
 #include <limits>
 #include <memory>
 #include <optional>
 #include <utility>
+#include <vector>
 
 #include "constants/stream_dict_common.h"
 #include "core/fdrm/fx_crypt.h"
@@ -111,27 +113,84 @@ ExtractOutcome ExtractAttachmentFileToSink(FPDF_ATTACHMENT attachment,
   }
 
   const ExtractFilterPath path = ClassifyExtractFilters(file_stream.Get());
-  auto stream_acc = pdfium::MakeRetain<CPDF_StreamAcc>(std::move(file_stream));
-  if (path == ExtractFilterPath::kSingleFlate) {
-    stream_acc->LoadAllDataRaw();
-    uint64_t total = 0;
-    switch (FlateModule::FlateDecodeToSink(stream_acc->GetSpan(),
-                                           max_decoded_bytes, sink, &total)) {
-      case FlateModule::SinkDecodeStatus::kSuccess:
-        return {EPDFAttachmentExtractStatus_kSuccess, total};
-      case FlateModule::SinkDecodeStatus::kLimitExceeded:
-        return {EPDFAttachmentExtractStatus_kSizeLimitExceeded, total};
-      case FlateModule::SinkDecodeStatus::kSinkError:
-        return {EPDFAttachmentExtractStatus_kWriteFailed, total};
+  // EmbedPDF(baidu-large-attachment-64bit): stream kUnfiltered and kSingleFlate
+  // attachments in bounded 1 MiB chunks without LoadAllDataRaw(), so >2 GiB
+  // attachments enforce max_decoded_bytes in O(1) memory without triggering
+  // PartitionAlloc::AllocOrDie().
+  if (path == ExtractFilterPath::kUnfiltered) {
+    const uint64_t raw_size = static_cast<uint64_t>(file_stream->GetRawSize());
+    if (max_decoded_bytes && raw_size > max_decoded_bytes) {
+      return {EPDFAttachmentExtractStatus_kSizeLimitExceeded, 0};
     }
-    NOTREACHED();
+    static constexpr size_t kChunkBytes = 1 << 20;  // 1 MiB
+    std::vector<uint8_t> chunk(
+        static_cast<size_t>(std::min<uint64_t>(raw_size, kChunkBytes)));
+    uint64_t offset = 0;
+    while (offset < raw_size) {
+      const size_t to_read = static_cast<size_t>(
+          std::min<uint64_t>(raw_size - offset, kChunkBytes));
+      if (!file_stream->ReadRawBlock(pdfium::span(chunk).first(to_read),
+                                     static_cast<FX_FILESIZE>(offset))) {
+        return {EPDFAttachmentExtractStatus_kWriteFailed, offset};
+      }
+      if (!sink(pdfium::span(chunk).first(to_read))) {
+        return {EPDFAttachmentExtractStatus_kWriteFailed, offset};
+      }
+      offset += to_read;
+    }
+    return {EPDFAttachmentExtractStatus_kSuccess, raw_size};
   }
 
-  if (path == ExtractFilterPath::kUnfiltered) {
-    stream_acc->LoadAllDataRaw();
-  } else {
-    stream_acc->LoadAllDataFiltered();
+  if (path == ExtractFilterPath::kSingleFlate) {
+    const uint64_t raw_size = static_cast<uint64_t>(file_stream->GetRawSize());
+    uint64_t raw_offset = 0;
+    fxcodec::StreamingFlateInflater inflater(
+        [&file_stream, raw_size,
+         &raw_offset](pdfium::span<uint8_t> out) -> size_t {
+          if (raw_offset >= raw_size) {
+            return 0;
+          }
+          const size_t to_read = static_cast<size_t>(
+              std::min<uint64_t>(raw_size - raw_offset, out.size()));
+          if (to_read == 0 ||
+              !file_stream->ReadRawBlock(
+                  out.first(to_read), static_cast<FX_FILESIZE>(raw_offset))) {
+            return 0;
+          }
+          raw_offset += to_read;
+          return to_read;
+        });
+    if (!inflater.IsValid()) {
+      return {EPDFAttachmentExtractStatus_kWriteFailed, 0};
+    }
+    static constexpr size_t kChunkBytes = 1 << 20;  // 1 MiB
+    std::vector<uint8_t> chunk(kChunkBytes);
+    uint64_t total = 0;
+    while (true) {
+      size_t produced = 0;
+      bool eof = false;
+      if (!inflater.ReadChunk(chunk, &produced, &eof)) {
+        return {EPDFAttachmentExtractStatus_kWriteFailed, total};
+      }
+      if (produced > 0) {
+        total += produced;
+        if (max_decoded_bytes && total > max_decoded_bytes) {
+          return {EPDFAttachmentExtractStatus_kSizeLimitExceeded,
+                  total - produced};
+        }
+        if (!sink(pdfium::span(chunk).first(produced))) {
+          return {EPDFAttachmentExtractStatus_kWriteFailed, total - produced};
+        }
+      }
+      if (eof || produced == 0) {
+        break;
+      }
+    }
+    return {EPDFAttachmentExtractStatus_kSuccess, total};
   }
+
+  auto stream_acc = pdfium::MakeRetain<CPDF_StreamAcc>(std::move(file_stream));
+  stream_acc->LoadAllDataFiltered();
   pdfium::span<const uint8_t> data = stream_acc->GetSpan();
   if (max_decoded_bytes && data.size() > max_decoded_bytes) {
     return {EPDFAttachmentExtractStatus_kSizeLimitExceeded, 0};
@@ -317,7 +376,8 @@ FPDFAttachment_HasKey(FPDF_ATTACHMENT attachment, FPDF_BYTESTRING key) {
   }
 
   CPDF_FileSpec spec(pdfium::WrapRetain(pFile));
-  RetainPtr<const CPDF_Dictionary> pParamsDict = spec.GetParamsDict();
+  // EmbedPDF(baidu-large-attachment-64bit): peek metadata without loading stream body.
+  RetainPtr<const CPDF_Dictionary> pParamsDict = spec.PeekParamsDict();
   return pParamsDict ? pParamsDict->KeyExist(key) : 0;
 }
 
@@ -329,7 +389,10 @@ FPDFAttachment_GetValueType(FPDF_ATTACHMENT attachment, FPDF_BYTESTRING key) {
 
   CPDF_FileSpec spec(
       pdfium::WrapRetain(CPDFObjectFromFPDFAttachment(attachment)));
-  RetainPtr<const CPDF_Object> pObj = spec.GetParamsDict()->GetObjectFor(key);
+  // EmbedPDF(baidu-large-attachment-64bit): peek metadata without loading stream body.
+  RetainPtr<const CPDF_Dictionary> params = spec.PeekParamsDict();
+  RetainPtr<const CPDF_Object> pObj =
+      params ? params->GetObjectFor(key) : nullptr;
   return pObj ? pObj->GetType() : FPDF_OBJECT_UNKNOWN;
 }
 
@@ -374,7 +437,8 @@ FPDFAttachment_GetStringValue(FPDF_ATTACHMENT attachment,
   }
 
   CPDF_FileSpec spec(pdfium::WrapRetain(file));
-  RetainPtr<const CPDF_Dictionary> params = spec.GetParamsDict();
+  // EmbedPDF(baidu-large-attachment-64bit): peek metadata without loading stream body.
+  RetainPtr<const CPDF_Dictionary> params = spec.PeekParamsDict();
   if (!params) {
     return 0;
   }
@@ -559,12 +623,14 @@ FPDFAttachment_GetSubtype(FPDF_ATTACHMENT attachment,
   // SAFETY: required from caller.
   auto buffer_span = UNSAFE_BUFFERS(SpanFromFPDFApiArgs(buffer, buflen));
   CPDF_FileSpec spec(pdfium::WrapRetain(file));
-  RetainPtr<const CPDF_Stream> file_stream = spec.GetFileStream();
-  if (!file_stream) {
+  // EmbedPDF(baidu-large-attachment-64bit): peek stream header without reading
+  // the compressed attachment body.
+  RetainPtr<const CPDF_Dictionary> stream_dict = spec.PeekFileStreamDict();
+  if (!stream_dict) {
     return Utf16EncodeMaybeCopyAndReturnLength(WideString(), buffer_span);
   }
 
-  ByteString subtype = file_stream->GetDict()->GetNameFor("Subtype");
+  ByteString subtype = stream_dict->GetNameFor("Subtype");
   if (subtype.IsEmpty()) {
     // Per API description, return an empty string in these cases.
     return Utf16EncodeMaybeCopyAndReturnLength(WideString(), buffer_span);
@@ -712,7 +778,8 @@ EPDFAttachment_GetIntegerValue(FPDF_ATTACHMENT attachment,
   }
 
   CPDF_FileSpec spec(pdfium::WrapRetain(file));
-  RetainPtr<const CPDF_Dictionary> params = spec.GetParamsDict();
+  // EmbedPDF(baidu-large-attachment-64bit): peek metadata without loading stream body.
+  RetainPtr<const CPDF_Dictionary> params = spec.PeekParamsDict();
   if (!params) {
     return false;
   }
@@ -784,9 +851,16 @@ EPDFAttachment_ExtractFileToOwnedBuffer(
     return false;
   }
 
-  DataVector<uint8_t> data;
+  // EmbedPDF(baidu-large-attachment-64bit): enforce uint32_t output bound upfront
+  // and accumulate into std::vector rather than PartitionAlloc DataVector.
+  const uint64_t effective_max =
+      (max_decoded_bytes == 0 ||
+       max_decoded_bytes > std::numeric_limits<uint32_t>::max())
+          ? static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())
+          : max_decoded_bytes;
+  std::vector<uint8_t> data;
   ExtractOutcome outcome = CapOutcomeToUint32(ExtractAttachmentFileToSink(
-      attachment, max_decoded_bytes,
+      attachment, effective_max,
       [&data](pdfium::span<const uint8_t> chunk) {
         data.insert(data.end(), chunk.begin(), chunk.end());
         return true;

@@ -64,6 +64,51 @@ EPDFBaidu_AttachmentAbortWrite(void* writer);
 FPDF_EXPORT FPDF_BOOL FPDF_CALLCONV
 EPDFBaidu_AttachmentGetSize64(FPDF_ATTACHMENT attachment, uint64_t* out_size);
 
+// EmbedPDF(baidu-large-attachment-64bit): path-based streaming ingest,
+// 64-bit extraction, and O(1) SHA-256 digest C APIs.
+// Status codes returned by path-based attachment ingest/extract/digest APIs
+// (aligned with EPDFAttachmentExtractStatus):
+//   0 = success
+//   1 = invalid argument / no embedded file stream
+//   2 = encode or decode failed
+//   3 = decoded size limit exceeded
+//   4 = file I/O failed
+//
+// Stream a local file directly into |attachment| inside |document| using O(1)
+// memory: reads |src_utf8_path| in 1 MiB chunks, computes MD5 & SHA-256 in one
+// pass, samples the first 256 KiB to choose FlateDecode vs uncompressed
+// passthrough, writes into |temp_utf8_path|, and attaches a self-deleting
+// file-backed stream whose destructor unlinks |temp_utf8_path|.
+FPDF_EXPORT FPDF_BOOL FPDF_CALLCONV
+EPDFBaidu_AttachmentWriteFromPath(FPDF_DOCUMENT document,
+                                  FPDF_ATTACHMENT attachment,
+                                  FPDF_BYTESTRING src_utf8_path,
+                                  FPDF_BYTESTRING temp_utf8_path,
+                                  char* out_sha256_hex,
+                                  unsigned long sha256_cap,
+                                  int* out_status);
+
+// Decode |attachment|'s embedded file stream directly to |dst_utf8_path| in
+// 256 KiB chunks with O(1) memory, enforcing optional |max_decoded_bytes|
+// (0 = unlimited) and optionally returning the decoded SHA-256 hex digest.
+FPDF_EXPORT FPDF_BOOL FPDF_CALLCONV
+EPDFBaidu_AttachmentExtractToPath64(FPDF_ATTACHMENT attachment,
+                                    FPDF_BYTESTRING dst_utf8_path,
+                                    uint64_t max_decoded_bytes,
+                                    uint64_t* out_size,
+                                    char* out_sha256_hex,
+                                    unsigned long sha256_cap,
+                                    int* out_status);
+
+// Compute the decoded SHA-256 hex digest of |attachment| in O(1) memory with
+// zero temporary files, enforcing optional |max_decoded_bytes| (0 = unlimited).
+FPDF_EXPORT FPDF_BOOL FPDF_CALLCONV
+EPDFBaidu_AttachmentDigestSha256(FPDF_ATTACHMENT attachment,
+                                 uint64_t max_decoded_bytes,
+                                 char* out_sha256_hex,
+                                 unsigned long sha256_cap,
+                                 int* out_status);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif  // __cplusplus

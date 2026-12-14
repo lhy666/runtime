@@ -24,6 +24,9 @@ class IFX_SeekableReadStream;
 class CPDF_Stream final : public CPDF_Object {
  public:
   static constexpr int kFileBufSize = 512;
+  // EmbedPDF(baidu-large-attachment-64bit): streams larger than 64 KiB stay
+  // backed by self-contained file ranges instead of copying into RAM.
+  static constexpr FX_FILESIZE kLazyFileStreamThreshold = 64 * 1024;
 
   CONSTRUCT_VIA_MAKE_RETAIN;
 
@@ -75,6 +78,15 @@ class CPDF_Stream final : public CPDF_Object {
   // [offset, offset + buffer.size()), from memory or from the view, without
   // loading the whole stream.
   bool ReadRawBlock(pdfium::span<uint8_t> buffer, FX_FILESIZE offset) const;
+  // EmbedPDF(baidu-large-attachment-64bit): replace a file-backed view (e.g.
+  // with a streaming decrypted view) and update 64-bit /Length in place.
+  void ReplaceFileViewAndLength(RetainPtr<IFX_SeekableReadStream> file);
+  // EmbedPDF(baidu-large-attachment-64bit): mark unfiltered file-backed stream
+  // to stream verbatim on save instead of Flate-recompressing in memory.
+  void set_passthrough_unfiltered(bool passthrough) {
+    passthrough_unfiltered_ = passthrough;
+  }
+  bool passthrough_unfiltered() const { return passthrough_unfiltered_; }
   bool IsMemoryBased() const {
     return std::holds_alternative<RetainPtr<const CFX_SharedBytes>>(data_);
   }
@@ -116,7 +128,8 @@ class CPDF_Stream final : public CPDF_Object {
   void FreezeChildren(std::set<const CPDF_Object*>* visited) override;
   void StampWriteGenerationOfChildren(uint32_t generation) override;
 
-  void SetLengthInDict(int length);
+  // EmbedPDF(baidu-large-attachment-64bit): support > 2 GiB stream lengths.
+  void SetLengthInDict(int64_t length);
 
   // EmbedPDF(layer-door): in-memory bytes are shared and immutable
   // (CFX_SharedBytes): a copy for a holder shares them, and SetData() and
@@ -126,6 +139,7 @@ class CPDF_Stream final : public CPDF_Object {
                RetainPtr<const CFX_SharedBytes>>
       data_;
   RetainPtr<CPDF_Dictionary> dict_;
+  bool passthrough_unfiltered_ = false;
 };
 
 inline CPDF_Stream* ToStream(CPDF_Object* obj) {

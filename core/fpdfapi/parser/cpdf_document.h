@@ -327,6 +327,10 @@ class CPDF_Document : public Observable,
   // CPDF_Parser::ParsedObjectsHolder:
   bool TryInit() override;
   RetainPtr<CPDF_Object> ParseIndirectObject(uint32_t objnum) override;
+  // EmbedPDF(baidu-large-attachment-64bit): peek stream header dictionaries
+  // without loading full stream payloads.
+  RetainPtr<const CPDF_Dictionary> PeekIndirectObjectDict(
+      uint32_t objnum) const override;
 
   CPDF_Parser::Error LoadDoc(RetainPtr<IFX_SeekableReadStream> pFileAccess,
                              const ByteString& password);

@@ -16,6 +16,10 @@
 #include "core/fxcrt/unowned_ptr.h"
 
 class CPDF_CryptoHandler;
+// EmbedPDF(baidu-large-attachment-64bit): forward-declare stream/archive for
+// streaming encryption helper.
+class CPDF_Stream;
+class IFX_ArchiveStream;
 
 class CPDF_Encryptor {
  public:
@@ -29,6 +33,11 @@ class CPDF_Encryptor {
   // EmbedPDF(save-security): nullopt when the content can't be encrypted.
   std::optional<DataVector<uint8_t>> Encrypt(
       pdfium::span<const uint8_t> src_data) const;
+  // EmbedPDF(baidu-large-attachment-64bit): 64-bit encrypted size and O(1)
+  // streaming encryption for large file-backed streams.
+  uint64_t EncryptedSize(uint64_t plain_size) const;
+  bool EncryptStreamToArchive(const CPDF_Stream* src,
+                              IFX_ArchiveStream* archive) const;
 
  private:
   UnownedPtr<const CPDF_CryptoHandler> const handler_;

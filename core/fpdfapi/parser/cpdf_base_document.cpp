@@ -239,3 +239,17 @@ CPDF_Object* CPDF_BaseDocument::GetOrParseIndirectObjectInternal(
 #endif
   return CPDF_Document::GetOrParseIndirectObjectInternal(objnum);
 }
+
+// EmbedPDF(baidu-large-attachment-64bit): check active layer overlay before
+// peeking base stream header dictionaries.
+RetainPtr<const CPDF_Dictionary> CPDF_BaseDocument::PeekIndirectObjectDict(
+    uint32_t objnum) const {
+  const CPDF_LayerDocument* layer =
+      CPDF_DocumentViewScope::GetCurrentLayerForBase(this);
+  if (layer && layer->HasPromotedObjects()) {
+    if (RetainPtr<CPDF_Object> promoted = layer->FindPromotedObject(objnum)) {
+      return promoted->GetDict();
+    }
+  }
+  return CPDF_Document::PeekIndirectObjectDict(objnum);
+}

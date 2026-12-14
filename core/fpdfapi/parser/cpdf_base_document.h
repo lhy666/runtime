@@ -77,6 +77,10 @@ class CPDF_BaseDocument final : public CPDF_Document, public Retainable {
   // always clones from the shared base rather than resolving back into the
   // layer overlay.
   CPDF_Object* GetOrParseIndirectObjectInternal(uint32_t objnum) override;
+  // EmbedPDF(baidu-large-attachment-64bit): check active layer overlay before
+  // peeking base stream header dictionaries.
+  RetainPtr<const CPDF_Dictionary> PeekIndirectObjectDict(
+      uint32_t objnum) const override;
 
 #if DCHECK_IS_ON()
   bool IsObjectPromotedInAnyLiveLayer(uint32_t objnum) const;

@@ -259,6 +259,29 @@ bool CPDF_LayerDocument::SharesBackingStorageWith(
   return CPDF_Document::SharesBackingStorageWith(stream);  // the base parser's file
 }
 
+// EmbedPDF(baidu-large-attachment-64bit): peek layer, base resident, or base
+// header dictionary without loading stream payloads.
+RetainPtr<const CPDF_Dictionary> CPDF_LayerDocument::PeekIndirectObjectDict(
+    uint32_t objnum) const {
+  if (RetainPtr<CPDF_Object> local = FindLayerVersion(objnum)) {
+    return local->GetDict();
+  }
+  if (base_) {
+    if (RetainPtr<const CPDF_Object> resident =
+            base_->GetIndirectObject(objnum)) {
+      return resident->GetDict();
+    }
+  }
+  if (CPDF_Parser* parser = GetParser()) {
+    RetainPtr<const CPDF_Dictionary> peeked;
+    if (parser->PeekIndirectObjectHeaderDict(objnum, &peeked) ==
+        CPDF_Parser::HeaderPeekStatus::kDictionary) {
+      return peeked;
+    }
+  }
+  return nullptr;
+}
+
 uint64_t CPDF_LayerDocument::GetOverlayEpoch() const {
   return overlay_epoch_;
 }

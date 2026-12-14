@@ -10,6 +10,7 @@
 #include <memory>
 #include <utility>
 
+#include "core/fpdfapi/parser/cpdf_dictionary.h"
 #include "core/fpdfapi/parser/cpdf_object.h"
 #include "core/fpdfapi/parser/cpdf_parser.h"
 #include "core/fpdfapi/parser/cpdf_read_only_graph_guard.h"
@@ -33,6 +34,14 @@ CPDF_IndirectObjectHolder::~CPDF_IndirectObjectHolder() {
 RetainPtr<const CPDF_Object> CPDF_IndirectObjectHolder::GetIndirectObject(
     uint32_t objnum) const {
   return pdfium::WrapRetain(GetIndirectObjectInternal(objnum));
+}
+
+// EmbedPDF(baidu-large-attachment-64bit): default dictionary peek uses cached
+// objects without triggering full stream body parses.
+RetainPtr<const CPDF_Dictionary>
+CPDF_IndirectObjectHolder::PeekIndirectObjectDict(uint32_t objnum) const {
+  const CPDF_Object* resident = GetIndirectObjectInternal(objnum);
+  return resident ? resident->GetDict() : nullptr;
 }
 
 RetainPtr<CPDF_Object> CPDF_IndirectObjectHolder::GetMutableIndirectObject(

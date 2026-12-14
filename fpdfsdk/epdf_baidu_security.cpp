@@ -11,6 +11,7 @@
 #include <string>
 #include <utility>
 
+#include "core/fdrm/fx_crypt.h"
 #include "core/fpdfapi/parser/cpdf_array.h"
 #include "core/fpdfapi/parser/cpdf_boolean.h"
 #include "core/fpdfapi/parser/cpdf_crypto_handler.h"
@@ -40,6 +41,40 @@ uint32_t BuildPermissions(uint32_t allowed_flags) {
   p &= 0xFFFFFFFCu;
   p |= 0xFFFFF0C0u;
   return p;
+}
+
+// EmbedPDF(baidu-large-attachment-64bit): R=4 owner entry & padding helpers.
+void PadPdfPassword(const ByteString& pwd, pdfium::span<uint8_t> out32) {
+  static constexpr std::array<uint8_t, 32> kDefaultPasscode = {
+      0x28, 0xbf, 0x4e, 0x5e, 0x4e, 0x75, 0x8a, 0x41, 0x64, 0x00, 0x4e,
+      0x56, 0xff, 0xfa, 0x01, 0x08, 0x2e, 0x2e, 0x00, 0xb6, 0xd0, 0x68,
+      0x3e, 0x80, 0x2f, 0x0c, 0xa9, 0xfe, 0x64, 0x53, 0x69, 0x7a};
+  const size_t n = std::min(pwd.GetLength(), out32.size());
+  auto rest = fxcrt::spancpy(out32, pwd.unsigned_span().first(n));
+  if (!rest.empty()) {
+    fxcrt::spancpy(rest, pdfium::span(kDefaultPasscode).first(rest.size()));
+  }
+}
+
+ByteString ComputeR4OwnerEntry(const ByteString& owner_pwd,
+                                const ByteString& user_pwd) {
+  std::array<uint8_t, 32> padded_owner = {};
+  PadPdfPassword(owner_pwd.IsEmpty() ? user_pwd : owner_pwd, padded_owner);
+  std::array<uint8_t, 16> digest = {};
+  CryptMd5Generate(padded_owner, digest);
+  for (int i = 0; i < 50; ++i) {
+    CryptMd5Generate(digest, digest);
+  }
+  std::array<uint8_t, 32> padded_user = {};
+  PadPdfPassword(user_pwd, padded_user);
+  std::array<uint8_t, 16> temp_key = {};
+  for (uint8_t i = 0; i <= 19; ++i) {
+    for (size_t j = 0; j < 16; ++j) {
+      temp_key[j] = digest[j] ^ i;
+    }
+    CryptArcFourCryptBlock(padded_user, temp_key);
+  }
+  return ByteString(ByteStringView(padded_user));
 }
 
 void* AllocOwnedJson(const std::string& json, unsigned long* out_size) {
@@ -107,18 +142,26 @@ EPDFBaidu_SetEncryptionEx(FPDF_DOCUMENT document,
       return 0;
     }
   } else {
-    // AES-128 R=4 uses standard 16-byte /ID + OnCreate().
-    DataVector<uint8_t> raw_id(16);
-    if (!EPDF_FillSecureRandom(raw_id)) {
-      return 0;
+    // EmbedPDF(baidu-large-attachment-64bit): R=4 Algorithm 3 /O + shared /ID.
+    // AES-128 R=4 uses Algorithm 3 /O plus shared trailer /ID[0] in OnCreate().
+    encrypt_dict->SetNewFor<CPDF_String>(
+        "O", ComputeR4OwnerEntry(owner_pwd, user_pwd));
+    RetainPtr<const CPDF_Array> existing_id = doc->GetFileIdentifier();
+    RetainPtr<const CPDF_Array> effective_id = existing_id;
+    if (!effective_id || effective_id->IsEmpty()) {
+      DataVector<uint8_t> raw_id(16);
+      if (!EPDF_FillSecureRandom(raw_id)) {
+        return 0;
+      }
+      auto id_arr = doc->New<CPDF_Array>();
+      id_arr->AppendNew<CPDF_String>(pdfium::span<const uint8_t>(raw_id),
+                                     CPDF_String::DataType::kIsHex);
+      id_arr->AppendNew<CPDF_String>(pdfium::span<const uint8_t>(raw_id),
+                                     CPDF_String::DataType::kIsHex);
+      doc->SetPresetFileIdentifier(id_arr);
+      effective_id = id_arr;
     }
-    auto id_arr = doc->New<CPDF_Array>();
-    id_arr->AppendNew<CPDF_String>(pdfium::span<const uint8_t>(raw_id),
-                                   CPDF_String::DataType::kIsHex);
-    id_arr->AppendNew<CPDF_String>(pdfium::span<const uint8_t>(raw_id),
-                                   CPDF_String::DataType::kIsHex);
-    handler->OnCreate(encrypt_dict.Get(), id_arr.Get(),
-                      user_pwd.IsEmpty() ? owner_pwd : user_pwd);
+    handler->OnCreate(encrypt_dict.Get(), effective_id.Get(), user_pwd);
   }
 
   CPDF_Document::PendingSecurity pending;

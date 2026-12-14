@@ -99,6 +99,12 @@ const CPDF_Object* CPDF_Reference::FastGetDirect() const {
   return (obj && !obj->IsReference()) ? obj : nullptr;
 }
 
+// EmbedPDF(baidu-large-attachment-64bit): peek target dictionary without
+// forcing stream-body parsing.
+RetainPtr<const CPDF_Dictionary> CPDF_Reference::PeekTargetDict() const {
+  return obj_list_ ? obj_list_->PeekIndirectObjectDict(ref_obj_num_) : nullptr;
+}
+
 void CPDF_Reference::SetRef(CPDF_IndirectObjectHolder* doc, uint32_t objnum) {
   // EmbedPDF(write-generation): a write past the layer's door is a bug.
   DCHECK_PDF_WRITABLE(this);

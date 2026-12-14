@@ -24,6 +24,10 @@
 
 class CPDF_Dictionary;
 class CPDF_Object;
+// EmbedPDF(baidu-large-attachment-64bit): forward-declare stream/archive for
+// streaming encryption helper.
+class CPDF_Stream;
+class IFX_ArchiveStream;
 
 class CPDF_CryptoHandler {
  public:
@@ -49,6 +53,13 @@ class CPDF_CryptoHandler {
       uint32_t objnum,
       uint32_t gennum,
       pdfium::span<const uint8_t> source) const;
+  // EmbedPDF(baidu-large-attachment-64bit): O(1)-memory streaming encryption
+  // for large file-backed streams.
+  uint64_t EncryptedSize(uint64_t plain_size) const;
+  bool EncryptStreamToArchive(uint32_t objnum,
+                              uint32_t gennum,
+                              const CPDF_Stream* src,
+                              IFX_ArchiveStream* archive) const;
 
   bool IsCipherAES() const;
 

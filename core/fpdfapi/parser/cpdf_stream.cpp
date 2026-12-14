@@ -8,6 +8,8 @@
 
 #include <stdint.h>
 
+#include <algorithm>
+#include <limits>
 #include <optional>
 #include <sstream>
 #include <utility>
@@ -40,6 +42,17 @@ bool IsMetaDataStreamDictionary(const CPDF_Dictionary* dict) {
          dict->GetNameFor("Subtype") == "XML";
 }
 
+// EmbedPDF(baidu-large-attachment-64bit): stream file-backed encoded streams
+// and unfiltered /EmbeddedFile passthrough streams directly without loading
+// entire payloads into RAM or invoking CPDF_FlateEncoder.
+bool ShouldStreamDirectlyOnWrite(const CPDF_Stream* stream, bool is_metadata) {
+  if (!stream || !stream->IsFileBased() || is_metadata) {
+    return false;
+  }
+  return stream->HasFilter() || stream->passthrough_unfiltered() ||
+         ValidateDictType(stream->GetDict().Get(), "EmbeddedFile");
+}
+
 }  // namespace
 
 CPDF_Stream::CPDF_Stream(RetainPtr<CPDF_Dictionary> dict)
@@ -59,7 +72,8 @@ CPDF_Stream::CPDF_Stream(RetainPtr<IFX_SeekableReadStream> file,
                          RetainPtr<CPDF_Dictionary> dict)
     : data_(std::move(file)), dict_(std::move(dict)) {
   CHECK(dict_->IsInline());
-  SetLengthInDict(pdfium::checked_cast<int>(
+  // EmbedPDF(baidu-large-attachment-64bit): allow > 2 GiB stream lengths.
+  SetLengthInDict(pdfium::checked_cast<int64_t>(
       std::get<RetainPtr<IFX_SeekableReadStream>>(data_)->GetSize()));
 }
 
@@ -74,7 +88,8 @@ CPDF_Stream::CPDF_Stream(RetainPtr<const CFX_SharedBytes> bytes,
                          RetainPtr<CPDF_Dictionary> dict)
     : data_(std::move(bytes)), dict_(std::move(dict)) {
   CHECK(dict_->IsInline());
-  SetLengthInDict(pdfium::checked_cast<int>(
+  // EmbedPDF(baidu-large-attachment-64bit): allow > 2 GiB stream lengths.
+  SetLengthInDict(pdfium::checked_cast<int64_t>(
       std::get<RetainPtr<const CFX_SharedBytes>>(data_)->size()));
 }
 
@@ -102,9 +117,26 @@ void CPDF_Stream::InitStreamFromFile(RetainPtr<IFX_SeekableReadStream> file) {
   // door, or one during a read-only walk, is a bug.
   DCHECK_PDF_GRAPH_MUTABLE_FOR(this);
   DCHECK_PDF_WRITABLE(this);
-  const int size = pdfium::checked_cast<int>(file->GetSize());
+  // EmbedPDF(baidu-large-attachment-64bit): allow > 2 GiB stream lengths.
+  const int64_t size = pdfium::checked_cast<int64_t>(file->GetSize());
   data_ = std::move(file);
   dict_ = pdfium::MakeRetain<CPDF_Dictionary>();
+  passthrough_unfiltered_ = false;
+  SetLengthInDict(size);
+}
+
+// EmbedPDF(baidu-large-attachment-64bit): swap backing file view in place
+// (used for O(1)-memory decrypted views during DecryptObjectTree).
+void CPDF_Stream::ReplaceFileViewAndLength(
+    RetainPtr<IFX_SeekableReadStream> file) {
+  DCHECK_PDF_GRAPH_MUTABLE_FOR(this);
+  DCHECK_PDF_WRITABLE(this);
+  const int64_t size = file ? pdfium::checked_cast<int64_t>(file->GetSize()) : 0;
+  if (!file || size == 0) {
+    SetData({});
+    return;
+  }
+  data_ = std::move(file);
   SetLengthInDict(size);
 }
 
@@ -165,9 +197,12 @@ RetainPtr<CPDF_Object> CPDF_Stream::CloneForHolderNonCyclic(
   RetainPtr<IFX_SeekableReadStream> view = BackingView();
   if (view && (view->IsSelfContained() ||
                (holder && holder->SharesBackingStorageWith(this)))) {
-    return pdfium::MakeRetain<CPDF_Stream>(
+    auto cloned = pdfium::MakeRetain<CPDF_Stream>(
         std::get<RetainPtr<IFX_SeekableReadStream>>(data_),
         std::move(pNewDict));
+    // EmbedPDF(baidu-large-attachment-64bit): preserve passthrough flag on copy-up.
+    cloned->set_passthrough_unfiltered(passthrough_unfiltered_);
+    return cloned;
   }
   auto pAcc = pdfium::MakeRetain<CPDF_StreamAcc>(pdfium::WrapRetain(this));
   pAcc->LoadAllDataRaw();
@@ -245,9 +280,11 @@ void CPDF_Stream::TakeData(DataVector<uint8_t> data) {
   // door, or one during a read-only walk, is a bug.
   DCHECK_PDF_GRAPH_MUTABLE_FOR(this);
   DCHECK_PDF_WRITABLE(this);
-  const int size = pdfium::checked_cast<int>(data.size());
+  // EmbedPDF(baidu-large-attachment-64bit): allow > 2 GiB stream lengths.
+  const int64_t size = pdfium::checked_cast<int64_t>(data.size());
   // EmbedPDF(layer-door): a new buffer; the old one may be shared.
   data_ = pdfium::MakeRetain<CFX_SharedBytes>(std::move(data));
+  passthrough_unfiltered_ = false;
   SetLengthInDict(size);
 }
 
@@ -293,6 +330,62 @@ bool CPDF_Stream::WriteTo(IFX_ArchiveStream* archive,
                           const CPDF_Encryptor* encryptor,
                           const CPDF_WriteContext* context) const {
   const bool is_metadata = IsMetaDataStreamDictionary(GetDict().Get());
+  // EmbedPDF(baidu-large-attachment-64bit): stream file-backed streams in fixed
+  // 256 KiB chunks (including encrypted and unfiltered /EmbeddedFile streams)
+  // without loading the entire payload into memory.
+  if (ShouldStreamDirectlyOnWrite(this, is_metadata)) {
+    const uint64_t raw_size = pdfium::checked_cast<uint64_t>(GetRawSize());
+    const uint64_t emitted_size =
+        encryptor ? encryptor->EncryptedSize(raw_size) : raw_size;
+    RetainPtr<const CPDF_Dictionary> dict_to_write = GetDict();
+    RetainPtr<CPDF_Dictionary> cloned_dict;
+    const bool has_length = dict_to_write->KeyExist("Length");
+    const int64_t current_length =
+        has_length ? dict_to_write->GetInteger64For("Length") : -1;
+    if (!has_length || current_length < 0 ||
+        static_cast<uint64_t>(current_length) != emitted_size) {
+      cloned_dict = ToDictionary(dict_to_write->Clone());
+      const int64_t length_i64 = pdfium::checked_cast<int64_t>(emitted_size);
+      if (length_i64 <= std::numeric_limits<int>::max()) {
+        cloned_dict->SetNewFor<CPDF_Number>("Length",
+                                            static_cast<int>(length_i64));
+      } else {
+        cloned_dict->SetFor("Length", CPDF_Number::FromInt64(length_i64));
+      }
+      dict_to_write = cloned_dict;
+    }
+
+    if (!dict_to_write->WriteTo(archive, encryptor, context) ||
+        !archive->WriteString("stream\r\n")) {
+      return false;
+    }
+
+    if (raw_size > 0) {
+      if (encryptor) {
+        if (!encryptor->EncryptStreamToArchive(this, archive)) {
+          return false;
+        }
+      } else {
+        static constexpr size_t kWriteChunkBytes = 256 * 1024;
+        DataVector<uint8_t> chunk(
+            static_cast<size_t>(std::min<uint64_t>(kWriteChunkBytes, raw_size)));
+        uint64_t offset = 0;
+        while (offset < raw_size) {
+          const size_t step = static_cast<size_t>(
+              std::min<uint64_t>(chunk.size(), raw_size - offset));
+          auto slice = pdfium::span(chunk).first(step);
+          if (!ReadRawBlock(slice, static_cast<FX_FILESIZE>(offset)) ||
+              !archive->WriteBlock(slice)) {
+            return false;
+          }
+          offset += step;
+        }
+      }
+    }
+
+    return archive->WriteString("\r\nendstream");
+  }
+
   CPDF_FlateEncoder encoder(pdfium::WrapRetain(this), !is_metadata);
 
   std::optional<DataVector<uint8_t>> encrypted_data;
@@ -341,10 +434,16 @@ pdfium::span<const uint8_t> CPDF_Stream::GetInMemoryRawData() const {
   return std::get<RetainPtr<const CFX_SharedBytes>>(data_)->span();
 }
 
-void CPDF_Stream::SetLengthInDict(int length) {
+// EmbedPDF(baidu-large-attachment-64bit): write 64-bit /Length above INT_MAX.
+void CPDF_Stream::SetLengthInDict(int64_t length) {
   // EmbedPDF(write-generation, reads-dont-write): a write past the layer's
   // door, or one during a read-only walk, is a bug.
   DCHECK_PDF_GRAPH_MUTABLE_FOR(this);
   DCHECK_PDF_WRITABLE(this);
-  dict_->SetNewFor<CPDF_Number>("Length", length);
+  if (length >= std::numeric_limits<int>::min() &&
+      length <= std::numeric_limits<int>::max()) {
+    dict_->SetNewFor<CPDF_Number>("Length", static_cast<int>(length));
+  } else {
+    dict_->SetFor("Length", CPDF_Number::FromInt64(length));
+  }
 }

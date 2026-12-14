@@ -4,6 +4,8 @@
 
 #include "public/epdf_baidu_attachment.h"
 
+#include <stdio.h>
+
 #include <algorithm>
 #include <array>
 #include <cstring>
@@ -13,6 +15,8 @@
 #include <utility>
 #include <vector>
 
+// EmbedPDF(baidu-large-attachment-64bit): stdio/file helpers for O(1) path APIs.
+#include "build/build_config.h"
 #include "constants/stream_dict_common.h"
 #include "core/fdrm/fx_crypt.h"
 #include "core/fdrm/fx_crypt_sha.h"
@@ -28,11 +32,22 @@
 #include "core/fpdfapi/parser/fpdf_parser_decode.h"
 #include "core/fpdfdoc/cpdf_filespec.h"
 #include "core/fxcodec/flate/flatemodule.h"
+// EmbedPDF(baidu-large-attachment-64bit): path/stream headers for O(1) I/O.
+#include "core/fxcrt/bytestring.h"
 #include "core/fxcrt/cfx_datetime.h"
+#include "core/fxcrt/cfx_fileaccess_stream.h"
+#include "core/fxcrt/compiler_specific.h"
 #include "core/fxcrt/data_vector.h"
+#include "core/fxcrt/fx_stream.h"
 #include "core/fxcrt/numerics/safe_conversions.h"
+#include "core/fxcrt/span.h"
 #include "core/fxcrt/unowned_ptr.h"
+#include "core/fxcrt/widestring.h"
 #include "fpdfsdk/cpdfsdk_helpers.h"
+
+#if !BUILDFLAG(IS_WIN)
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -64,11 +79,177 @@ StreamReadMode ClassifyReadMode(const CPDF_Stream* stream) {
   return StreamReadMode::kSingleFlate;
 }
 
+// EmbedPDF(baidu-large-attachment-64bit): path-streaming helpers, adaptive Flate
+// sampling, slab-backed writer, and RAII self-deleting temp file stream.
+constexpr int kPathStatusSuccess = 0;
+constexpr int kPathStatusNoFileStream = 1;
+constexpr int kPathStatusCodecFailed = 2;
+constexpr int kPathStatusLimitExceeded = 3;
+constexpr int kPathStatusIoFailed = 4;
+
+constexpr size_t kWriterSlabBytes = 256 * 1024;
+constexpr size_t kAdaptiveSampleBytes = 256 * 1024;
+constexpr size_t kPathIngestChunkBytes = 1024 * 1024;
+constexpr size_t kPathExtractChunkBytes = 256 * 1024;
+
+FILE* OpenBinaryFile(const char* utf8_path, const char* mode) {
+  if (!utf8_path || utf8_path[0] == '\0') {
+    return nullptr;
+  }
+#if BUILDFLAG(IS_WIN)
+  WideString wpath = WideString::FromUTF8(ByteStringView(utf8_path));
+  WideString wmode = WideString::FromUTF8(ByteStringView(mode));
+  if (wpath.IsEmpty() || wmode.IsEmpty()) {
+    return nullptr;
+  }
+  return _wfopen(wpath.c_str(), wmode.c_str());
+#else
+  return fopen(utf8_path, mode);
+#endif
+}
+
+void UnlinkUtf8File(const char* utf8_path) {
+  if (!utf8_path || utf8_path[0] == '\0') {
+    return;
+  }
+#if BUILDFLAG(IS_WIN)
+  WideString wpath = WideString::FromUTF8(ByteStringView(utf8_path));
+  if (!wpath.IsEmpty()) {
+    _wunlink(wpath.c_str());
+  }
+#else
+  unlink(utf8_path);
+#endif
+}
+
+bool CloseOutputStream(FILE* fp) {
+  if (!fp) {
+    return false;
+  }
+  const bool flush_ok = fflush(fp) == 0 && !ferror(fp);
+  const bool close_ok = fclose(fp) == 0;
+  return flush_ok && close_ok;
+}
+
+void WriteSha256Hex(const std::array<uint8_t, 32>& digest,
+                    char* out_sha256_hex,
+                    unsigned long sha256_cap) {
+  if (!out_sha256_hex || sha256_cap < 65) {
+    return;
+  }
+  static constexpr char kHex[] = "0123456789abcdef";
+  auto out = UNSAFE_BUFFERS(
+      pdfium::span(out_sha256_hex, static_cast<size_t>(sha256_cap)));
+  for (size_t i = 0; i < 32; ++i) {
+    out[i * 2] = kHex[digest[i] >> 4];
+    out[i * 2 + 1] = kHex[digest[i] & 0x0f];
+  }
+  out[64] = '\0';
+}
+
 RetainPtr<CPDF_Number> MakeSizeNumber(uint64_t value) {
   if (value <= static_cast<uint64_t>(std::numeric_limits<int>::max())) {
     return pdfium::MakeRetain<CPDF_Number>(static_cast<int>(value));
   }
+  // EmbedPDF(baidu-large-attachment-64bit): preserve exact 64-bit integer
+  // sizes above INT_MAX instead of degrading to 32-bit float.
+  if (value <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+    return CPDF_Number::FromInt64(static_cast<int64_t>(value));
+  }
   return pdfium::MakeRetain<CPDF_Number>(static_cast<float>(value));
+}
+
+// Self-contained file stream over a session-owned temporary file. Closes the
+// OS handle before unlinking so temp files are reclaimed on Windows and POSIX
+// whenever the owning CPDF_Stream / layer / aborted transaction drops.
+class SelfDeletingFileStream final : public IFX_SeekableReadStream {
+ public:
+  CONSTRUCT_VIA_MAKE_RETAIN;
+
+  FX_FILESIZE GetSize() override { return stream_ ? stream_->GetSize() : 0; }
+
+  bool IsSelfContained() const override { return true; }
+
+  IFX_SeekableReadStream* GetUnderlyingStream() override { return this; }
+
+  bool ReadBlockAtOffset(pdfium::span<uint8_t> buffer,
+                         FX_FILESIZE offset) override {
+    if (buffer.empty()) {
+      return offset >= 0 && offset <= GetSize();
+    }
+    return stream_ && stream_->ReadBlockAtOffset(buffer, offset);
+  }
+
+ private:
+  SelfDeletingFileStream(RetainPtr<CFX_FileAccessStream> stream,
+                         ByteString temp_path)
+      : stream_(std::move(stream)), temp_path_(std::move(temp_path)) {}
+
+  ~SelfDeletingFileStream() override {
+    stream_.Reset();
+    UnlinkUtf8File(temp_path_.c_str());
+  }
+
+  RetainPtr<CFX_FileAccessStream> stream_;
+  ByteString temp_path_;
+};
+
+RetainPtr<CPDF_Dictionary> BuildEmbeddedFileStreamDict(
+    CPDF_Document* doc,
+    uint64_t total_input,
+    const std::array<uint8_t, 16>& md5_digest,
+    bool flate_encoded) {
+  auto stream_dict = doc->New<CPDF_Dictionary>();
+  stream_dict->SetNewFor<CPDF_Name>("Type", "EmbeddedFile");
+  if (flate_encoded) {
+    stream_dict->SetNewFor<CPDF_Name>("Filter", "FlateDecode");
+  }
+  stream_dict->SetFor(pdfium::stream::kDL, MakeSizeNumber(total_input));
+
+  auto params = stream_dict->SetNewFor<CPDF_Dictionary>("Params");
+  params->SetFor("Size", MakeSizeNumber(total_input));
+  CFX_DateTime now = CFX_DateTime::Now();
+  params->SetNewFor<CPDF_String>(
+      "CreationDate",
+      ByteString::Format("D:%d%02d%02d%02d%02d%02d", now.GetYear(),
+                         now.GetMonth(), now.GetDay(), now.GetHour(),
+                         now.GetMinute(), now.GetSecond()));
+  params->SetNewFor<CPDF_String>("CheckSum", md5_digest,
+                                 CPDF_String::DataType::kIsHex);
+  return stream_dict;
+}
+
+bool ShouldCompressSample(pdfium::span<const uint8_t> sample) {
+  if (sample.empty()) {
+    return false;
+  }
+  fxcodec::StreamingFlateDeflater trial;
+  if (!trial.IsValid()) {
+    return true;
+  }
+  size_t compressed_bytes = 0;
+  auto count_sink = [&compressed_bytes](pdfium::span<const uint8_t> out) {
+    compressed_bytes += out.size();
+    return true;
+  };
+  if (!trial.DeflateChunk(sample, count_sink) || !trial.Finish(count_sink)) {
+    return true;
+  }
+  // Require at least 5% size savings to pay Flate CPU cost on large attachments.
+  return compressed_bytes < sample.size() - (sample.size() / 20);
+}
+
+RetainPtr<CPDF_Dictionary> PromoteFileSpecDictionary(CPDF_Document* doc,
+                                                     CPDF_Object* file) {
+  if (!doc || !file || !file->IsWritable() || !file->IsDictionary()) {
+    return nullptr;
+  }
+  if (file->GetObjNum() != 0) {
+    RetainPtr<CPDF_Object> promoted =
+        doc->GetMutableIndirectObject(file->GetObjNum());
+    return ToDictionary(std::move(promoted));
+  }
+  return pdfium::WrapRetain(file->AsMutableDictionary());
 }
 
 struct AttachmentStreamReader {
@@ -86,9 +267,32 @@ struct AttachmentStreamWriter {
   CryptMd5Context md5 = {};
   CryptSha2Context sha256 = {};
   std::unique_ptr<fxcodec::StreamingFlateDeflater> deflater;
-  DataVector<uint8_t> compressed;
+  // EmbedPDF(baidu-large-attachment-64bit): slab-backed writer storage avoids
+  // 2x DataVector reallocation spikes in wasm32 4 GiB heaps.
+  std::vector<DataVector<uint8_t>> compressed_slabs;
+  size_t total_compressed = 0;
   uint64_t total_input = 0;
   bool failed = false;
+
+  bool AppendCompressed(pdfium::span<const uint8_t> chunk) {
+    size_t offset = 0;
+    while (offset < chunk.size()) {
+      if (compressed_slabs.empty() ||
+          compressed_slabs.back().size() >= kWriterSlabBytes) {
+        DataVector<uint8_t> slab;
+        slab.reserve(kWriterSlabBytes);
+        compressed_slabs.push_back(std::move(slab));
+      }
+      DataVector<uint8_t>& tail = compressed_slabs.back();
+      const size_t avail = kWriterSlabBytes - tail.size();
+      const size_t take = std::min(avail, chunk.size() - offset);
+      tail.insert(tail.end(), chunk.begin() + offset,
+                  chunk.begin() + offset + take);
+      offset += take;
+      total_compressed += take;
+    }
+    return true;
+  }
 };
 
 }  // namespace
@@ -218,19 +422,9 @@ EPDFBaidu_AttachmentBeginWrite(FPDF_DOCUMENT document,
                                FPDF_ATTACHMENT attachment) {
   ScopedFPDFDocumentView view(document);
   CPDF_Document* doc = view.Get();
+  // EmbedPDF(baidu-large-attachment-64bit): promote via shared helper.
   CPDF_Object* file = CPDFObjectFromFPDFAttachment(attachment);
-  if (!doc || !file || !file->IsWritable() || !file->IsDictionary()) {
-    return nullptr;
-  }
-
-  RetainPtr<CPDF_Dictionary> spec_dict;
-  if (file->GetObjNum() != 0) {
-    RetainPtr<CPDF_Object> promoted =
-        doc->GetMutableIndirectObject(file->GetObjNum());
-    spec_dict = ToDictionary(std::move(promoted));
-  } else {
-    spec_dict.Reset(file->AsMutableDictionary());
-  }
+  RetainPtr<CPDF_Dictionary> spec_dict = PromoteFileSpecDictionary(doc, file);
   if (!spec_dict) {
     return nullptr;
   }
@@ -264,12 +458,11 @@ EPDFBaidu_AttachmentWriteChunk(void* writer_ptr,
   CryptSha256Update(&writer->sha256, chunk);
   writer->total_input += chunk.size();
 
+  // EmbedPDF(baidu-large-attachment-64bit): append into 256 KiB slabs and
+  // assemble exact final buffer once on FinishWrite.
   const bool ok = writer->deflater->DeflateChunk(
       chunk, [writer](pdfium::span<const uint8_t> compressed_chunk) {
-        writer->compressed.insert(writer->compressed.end(),
-                                  compressed_chunk.begin(),
-                                  compressed_chunk.end());
-        return true;
+        return writer->AppendCompressed(compressed_chunk);
       });
   if (!ok) {
     writer->failed = true;
@@ -289,9 +482,8 @@ EPDFBaidu_AttachmentFinishWrite(void* writer_ptr,
   }
   const bool finished = writer->deflater->Finish(
       [w = writer.get()](pdfium::span<const uint8_t> compressed_chunk) {
-        w->compressed.insert(w->compressed.end(), compressed_chunk.begin(),
-                             compressed_chunk.end());
-        return true;
+        // EmbedPDF(baidu-large-attachment-64bit): collect into 256 KiB slabs.
+        return w->AppendCompressed(compressed_chunk);
       });
   if (!finished) {
     return 0;
@@ -302,39 +494,32 @@ EPDFBaidu_AttachmentFinishWrite(void* writer_ptr,
   std::array<uint8_t, 32> sha256_digest = {};
   CryptSha256Finish(&writer->sha256, sha256_digest);
 
+  // EmbedPDF(baidu-large-attachment-64bit): assemble slabs into exact final
+  // buffer once and release slabs progressively.
+  DataVector<uint8_t> assembled(writer->total_compressed);
+  size_t cursor = 0;
+  for (auto& slab : writer->compressed_slabs) {
+    if (!slab.empty()) {
+      std::memcpy(assembled.data() + cursor, slab.data(), slab.size());
+      cursor += slab.size();
+      DataVector<uint8_t>().swap(slab);
+    }
+  }
+  writer->compressed_slabs.clear();
+
   ScopedFPDFDocumentView view(FPDFDocumentFromCPDFDocument(writer->doc.get()));
-  auto stream_dict = writer->doc->New<CPDF_Dictionary>();
-  stream_dict->SetNewFor<CPDF_Name>("Type", "EmbeddedFile");
-  stream_dict->SetNewFor<CPDF_Name>("Filter", "FlateDecode");
-  stream_dict->SetFor(pdfium::stream::kDL, MakeSizeNumber(writer->total_input));
+  RetainPtr<CPDF_Dictionary> stream_dict = BuildEmbeddedFileStreamDict(
+      writer->doc.get(), writer->total_input, md5_digest,
+      /*flate_encoded=*/true);
 
-  auto params = stream_dict->SetNewFor<CPDF_Dictionary>("Params");
-  params->SetFor("Size", MakeSizeNumber(writer->total_input));
-  CFX_DateTime now = CFX_DateTime::Now();
-  params->SetNewFor<CPDF_String>(
-      "CreationDate",
-      ByteString::Format("D:%d%02d%02d%02d%02d%02d", now.GetYear(),
-                         now.GetMonth(), now.GetDay(), now.GetHour(),
-                         now.GetMinute(), now.GetSecond()));
-  params->SetNewFor<CPDF_String>("CheckSum", md5_digest,
-                                 CPDF_String::DataType::kIsHex);
-
-  auto stream = writer->doc->NewIndirect<CPDF_Stream>(
-      std::move(writer->compressed), std::move(stream_dict));
+  auto stream = writer->doc->NewIndirect<CPDF_Stream>(std::move(assembled),
+                                                      std::move(stream_dict));
   auto ef_dict = writer->file_spec->SetNewFor<CPDF_Dictionary>("EF");
   ef_dict->SetNewFor<CPDF_Reference>("F", writer->doc.get(),
                                      stream->GetObjNum());
 
-  if (out_sha256_hex && sha256_cap >= 65) {
-    static constexpr char kHex[] = "0123456789abcdef";
-    auto out = UNSAFE_BUFFERS(
-        pdfium::span(out_sha256_hex, static_cast<size_t>(sha256_cap)));
-    for (size_t i = 0; i < 32; ++i) {
-      out[i * 2] = kHex[sha256_digest[i] >> 4];
-      out[i * 2 + 1] = kHex[sha256_digest[i] & 0x0f];
-    }
-    out[64] = '\0';
-  }
+  // EmbedPDF(baidu-large-attachment-64bit): format SHA-256 hex digest.
+  WriteSha256Hex(sha256_digest, out_sha256_hex, sha256_cap);
   return 1;
 }
 
@@ -353,36 +538,368 @@ EPDFBaidu_AttachmentGetSize64(FPDF_ATTACHMENT attachment, uint64_t* out_size) {
   if (!file) {
     return 0;
   }
+  // EmbedPDF(baidu-large-attachment-64bit): read 64-bit integer sizes via
+  // PeekParamsDict/PeekFileStreamDict without loading stream payloads.
   auto read_size_obj = [](const CPDF_Object* val, uint64_t* out) -> bool {
     if (!val || !val->IsNumber()) {
       return false;
     }
-    const CPDF_Number* num_obj = val->AsNumber();
-    if (num_obj->IsInteger()) {
-      const int iv = num_obj->GetInteger();
-      if (iv < 0) {
-        return false;
-      }
-      *out = static_cast<uint64_t>(iv);
-      return true;
-    }
-    const float fv = num_obj->GetNumber();
-    if (fv < 0.0f) {
+    const int64_t iv = val->AsNumber()->GetInteger64();
+    if (iv < 0) {
       return false;
     }
-    *out = static_cast<uint64_t>(fv);
+    *out = static_cast<uint64_t>(iv);
     return true;
   };
   CPDF_FileSpec spec(pdfium::WrapRetain(file));
-  RetainPtr<const CPDF_Dictionary> params = spec.GetParamsDict();
+  RetainPtr<const CPDF_Dictionary> params = spec.PeekParamsDict();
   if (params && read_size_obj(params->GetObjectFor("Size").Get(), out_size)) {
     return 1;
   }
-  RetainPtr<const CPDF_Stream> stream = spec.GetFileStream();
-  if (stream &&
-      read_size_obj(stream->GetDict()->GetObjectFor(pdfium::stream::kDL).Get(),
+  RetainPtr<const CPDF_Dictionary> stream_dict = spec.PeekFileStreamDict();
+  if (stream_dict &&
+      read_size_obj(stream_dict->GetObjectFor(pdfium::stream::kDL).Get(),
                     out_size)) {
     return 1;
   }
   return 0;
+}
+
+// EmbedPDF(baidu-large-attachment-64bit): path ingest, extract, and SHA-256.
+FPDF_EXPORT FPDF_BOOL FPDF_CALLCONV
+EPDFBaidu_AttachmentWriteFromPath(FPDF_DOCUMENT document,
+                                  FPDF_ATTACHMENT attachment,
+                                  FPDF_BYTESTRING src_utf8_path,
+                                  FPDF_BYTESTRING temp_utf8_path,
+                                  char* out_sha256_hex,
+                                  unsigned long sha256_cap,
+                                  int* out_status) {
+  if (out_status) {
+    *out_status = kPathStatusNoFileStream;
+  }
+  ScopedFPDFDocumentView view(document);
+  CPDF_Document* doc = view.Get();
+  RetainPtr<CPDF_Dictionary> spec_dict =
+      PromoteFileSpecDictionary(doc, CPDFObjectFromFPDFAttachment(attachment));
+  if (!spec_dict || !src_utf8_path || src_utf8_path[0] == '\0' ||
+      !temp_utf8_path || temp_utf8_path[0] == '\0') {
+    return 0;
+  }
+
+  FILE* src_fp = OpenBinaryFile(src_utf8_path, "rb");
+  if (!src_fp) {
+    if (out_status) {
+      *out_status = kPathStatusIoFailed;
+    }
+    return 0;
+  }
+
+  DataVector<uint8_t> buffer(kPathIngestChunkBytes);
+  const size_t first_read =
+      fread(buffer.data(), 1, kAdaptiveSampleBytes, src_fp);
+  if (first_read == 0 && ferror(src_fp)) {
+    fclose(src_fp);
+    if (out_status) {
+      *out_status = kPathStatusIoFailed;
+    }
+    return 0;
+  }
+
+  CryptMd5Context md5 = CryptMd5Start();
+  CryptSha2Context sha256 = {};
+  CryptSha256Start(&sha256);
+
+  if (first_read == 0) {
+    fclose(src_fp);
+    std::array<uint8_t, 16> md5_digest = {};
+    CryptMd5Finish(&md5, md5_digest);
+    std::array<uint8_t, 32> sha256_digest = {};
+    CryptSha256Finish(&sha256, sha256_digest);
+    RetainPtr<CPDF_Dictionary> stream_dict = BuildEmbeddedFileStreamDict(
+        doc, /*total_input=*/0, md5_digest, /*flate_encoded=*/false);
+    auto stream = doc->NewIndirect<CPDF_Stream>(DataVector<uint8_t>(),
+                                                std::move(stream_dict));
+    auto ef_dict = spec_dict->SetNewFor<CPDF_Dictionary>("EF");
+    ef_dict->SetNewFor<CPDF_Reference>("F", doc, stream->GetObjNum());
+    WriteSha256Hex(sha256_digest, out_sha256_hex, sha256_cap);
+    if (out_status) {
+      *out_status = kPathStatusSuccess;
+    }
+    return 1;
+  }
+
+  auto first_sample = pdfium::span(buffer).first(first_read);
+  CryptMd5Update(&md5, first_sample);
+  CryptSha256Update(&sha256, first_sample);
+  uint64_t total_input = first_read;
+  const bool use_flate = ShouldCompressSample(first_sample);
+
+  FILE* temp_fp = OpenBinaryFile(temp_utf8_path, "wb");
+  if (!temp_fp) {
+    fclose(src_fp);
+    if (out_status) {
+      *out_status = kPathStatusIoFailed;
+    }
+    return 0;
+  }
+
+  bool write_failed = false;
+  bool codec_failed = false;
+  std::unique_ptr<fxcodec::StreamingFlateDeflater> deflater;
+  auto write_temp_sink = [temp_fp,
+                          &write_failed](pdfium::span<const uint8_t> out) {
+    if (out.empty()) {
+      return true;
+    }
+    if (fwrite(out.data(), 1, out.size(), temp_fp) != out.size()) {
+      write_failed = true;
+      return false;
+    }
+    return true;
+  };
+
+  if (use_flate) {
+    deflater = std::make_unique<fxcodec::StreamingFlateDeflater>();
+    if (!deflater->IsValid()) {
+      codec_failed = true;
+    } else if (!deflater->DeflateChunk(first_sample, write_temp_sink)) {
+      codec_failed = !write_failed;
+    }
+  } else {
+    write_temp_sink(first_sample);
+  }
+
+  while (!write_failed && !codec_failed) {
+    const size_t got = fread(buffer.data(), 1, buffer.size(), src_fp);
+    if (got > 0) {
+      auto slice = pdfium::span(buffer).first(got);
+      CryptMd5Update(&md5, slice);
+      CryptSha256Update(&sha256, slice);
+      total_input += got;
+      if (use_flate) {
+        if (!deflater->DeflateChunk(slice, write_temp_sink)) {
+          codec_failed = !write_failed;
+        }
+      } else {
+        write_temp_sink(slice);
+      }
+    }
+    if (got < buffer.size()) {
+      if (ferror(src_fp)) {
+        write_failed = true;
+      }
+      break;
+    }
+  }
+
+  if (!write_failed && !codec_failed && use_flate) {
+    if (!deflater->Finish(write_temp_sink)) {
+      codec_failed = !write_failed;
+    }
+  }
+
+  fclose(src_fp);
+  if (!CloseOutputStream(temp_fp)) {
+    write_failed = true;
+  }
+
+  if (write_failed || codec_failed) {
+    UnlinkUtf8File(temp_utf8_path);
+    if (out_status) {
+      *out_status = write_failed ? kPathStatusIoFailed : kPathStatusCodecFailed;
+    }
+    return 0;
+  }
+
+  RetainPtr<CFX_FileAccessStream> temp_access =
+      CFX_FileAccessStream::CreateFromFilename(temp_utf8_path);
+  if (!temp_access) {
+    UnlinkUtf8File(temp_utf8_path);
+    if (out_status) {
+      *out_status = kPathStatusIoFailed;
+    }
+    return 0;
+  }
+  auto temp_stream = pdfium::MakeRetain<SelfDeletingFileStream>(
+      std::move(temp_access), ByteString(temp_utf8_path));
+
+  std::array<uint8_t, 16> md5_digest = {};
+  CryptMd5Finish(&md5, md5_digest);
+  std::array<uint8_t, 32> sha256_digest = {};
+  CryptSha256Finish(&sha256, sha256_digest);
+
+  RetainPtr<CPDF_Dictionary> stream_dict = BuildEmbeddedFileStreamDict(
+      doc, total_input, md5_digest, /*flate_encoded=*/use_flate);
+  auto stream = doc->NewIndirect<CPDF_Stream>(std::move(temp_stream),
+                                              std::move(stream_dict));
+  if (!use_flate) {
+    stream->set_passthrough_unfiltered(true);
+  }
+  auto ef_dict = spec_dict->SetNewFor<CPDF_Dictionary>("EF");
+  ef_dict->SetNewFor<CPDF_Reference>("F", doc, stream->GetObjNum());
+
+  WriteSha256Hex(sha256_digest, out_sha256_hex, sha256_cap);
+  if (out_status) {
+    *out_status = kPathStatusSuccess;
+  }
+  return 1;
+}
+
+FPDF_EXPORT FPDF_BOOL FPDF_CALLCONV
+EPDFBaidu_AttachmentExtractToPath64(FPDF_ATTACHMENT attachment,
+                                    FPDF_BYTESTRING dst_utf8_path,
+                                    uint64_t max_decoded_bytes,
+                                    uint64_t* out_size,
+                                    char* out_sha256_hex,
+                                    unsigned long sha256_cap,
+                                    int* out_status) {
+  if (out_size) {
+    *out_size = 0;
+  }
+  if (out_status) {
+    *out_status = kPathStatusNoFileStream;
+  }
+  if (!dst_utf8_path || dst_utf8_path[0] == '\0') {
+    return 0;
+  }
+
+  void* reader_ptr = EPDFBaidu_AttachmentOpenReader(attachment);
+  if (!reader_ptr) {
+    return 0;
+  }
+
+  FILE* dst_fp = OpenBinaryFile(dst_utf8_path, "wb");
+  if (!dst_fp) {
+    EPDFBaidu_AttachmentCloseReader(reader_ptr);
+    if (out_status) {
+      *out_status = kPathStatusIoFailed;
+    }
+    return 0;
+  }
+
+  const bool want_sha = out_sha256_hex && sha256_cap >= 65;
+  CryptSha2Context sha256 = {};
+  if (want_sha) {
+    CryptSha256Start(&sha256);
+  }
+
+  DataVector<uint8_t> chunk(kPathExtractChunkBytes);
+  uint64_t total = 0;
+  int status = kPathStatusSuccess;
+  while (true) {
+    unsigned long got = 0;
+    FPDF_BOOL eof = 0;
+    if (!EPDFBaidu_AttachmentReadChunk(reader_ptr, chunk.data(),
+                                       static_cast<unsigned long>(chunk.size()),
+                                       &got, &eof)) {
+      status = kPathStatusCodecFailed;
+      break;
+    }
+    if (got > 0) {
+      total += got;
+      if (max_decoded_bytes > 0 && total > max_decoded_bytes) {
+        status = kPathStatusLimitExceeded;
+        break;
+      }
+      if (fwrite(chunk.data(), 1, got, dst_fp) != got) {
+        status = kPathStatusIoFailed;
+        break;
+      }
+      if (want_sha) {
+        CryptSha256Update(&sha256, pdfium::span(chunk).first(got));
+      }
+    }
+    if (eof || got == 0) {
+      break;
+    }
+  }
+
+  EPDFBaidu_AttachmentCloseReader(reader_ptr);
+  if (!CloseOutputStream(dst_fp) && status == kPathStatusSuccess) {
+    status = kPathStatusIoFailed;
+  }
+
+  if (status != kPathStatusSuccess) {
+    UnlinkUtf8File(dst_utf8_path);
+    if (out_status) {
+      *out_status = status;
+    }
+    return 0;
+  }
+
+  if (want_sha) {
+    std::array<uint8_t, 32> sha256_digest = {};
+    CryptSha256Finish(&sha256, sha256_digest);
+    WriteSha256Hex(sha256_digest, out_sha256_hex, sha256_cap);
+  }
+  if (out_size) {
+    *out_size = total;
+  }
+  if (out_status) {
+    *out_status = kPathStatusSuccess;
+  }
+  return 1;
+}
+
+FPDF_EXPORT FPDF_BOOL FPDF_CALLCONV
+EPDFBaidu_AttachmentDigestSha256(FPDF_ATTACHMENT attachment,
+                                 uint64_t max_decoded_bytes,
+                                 char* out_sha256_hex,
+                                 unsigned long sha256_cap,
+                                 int* out_status) {
+  if (out_status) {
+    *out_status = kPathStatusNoFileStream;
+  }
+  if (!out_sha256_hex || sha256_cap < 65) {
+    return 0;
+  }
+
+  void* reader_ptr = EPDFBaidu_AttachmentOpenReader(attachment);
+  if (!reader_ptr) {
+    return 0;
+  }
+
+  CryptSha2Context sha256 = {};
+  CryptSha256Start(&sha256);
+  DataVector<uint8_t> chunk(kPathExtractChunkBytes);
+  uint64_t total = 0;
+  int status = kPathStatusSuccess;
+
+  while (true) {
+    unsigned long got = 0;
+    FPDF_BOOL eof = 0;
+    if (!EPDFBaidu_AttachmentReadChunk(reader_ptr, chunk.data(),
+                                       static_cast<unsigned long>(chunk.size()),
+                                       &got, &eof)) {
+      status = kPathStatusCodecFailed;
+      break;
+    }
+    if (got > 0) {
+      total += got;
+      if (max_decoded_bytes > 0 && total > max_decoded_bytes) {
+        status = kPathStatusLimitExceeded;
+        break;
+      }
+      CryptSha256Update(&sha256, pdfium::span(chunk).first(got));
+    }
+    if (eof || got == 0) {
+      break;
+    }
+  }
+
+  EPDFBaidu_AttachmentCloseReader(reader_ptr);
+  if (status != kPathStatusSuccess) {
+    if (out_status) {
+      *out_status = status;
+    }
+    return 0;
+  }
+
+  std::array<uint8_t, 32> sha256_digest = {};
+  CryptSha256Finish(&sha256, sha256_digest);
+  WriteSha256Hex(sha256_digest, out_sha256_hex, sha256_cap);
+  if (out_status) {
+    *out_status = kPathStatusSuccess;
+  }
+  return 1;
 }

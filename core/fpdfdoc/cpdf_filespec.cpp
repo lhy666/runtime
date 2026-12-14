@@ -15,6 +15,7 @@
 #include "core/fpdfapi/parser/cpdf_dictionary.h"
 #include "core/fpdfapi/parser/cpdf_name.h"
 #include "core/fpdfapi/parser/cpdf_object.h"
+#include "core/fpdfapi/parser/cpdf_reference.h"
 #include "core/fpdfapi/parser/cpdf_stream.h"
 #include "core/fpdfapi/parser/cpdf_string.h"
 #include "core/fpdfapi/parser/fpdf_parser_decode.h"
@@ -159,6 +160,60 @@ RetainPtr<const CPDF_Stream> CPDF_FileSpec::GetFileStream() const {
 RetainPtr<const CPDF_Dictionary> CPDF_FileSpec::GetParamsDict() const {
   RetainPtr<const CPDF_Stream> pStream = GetFileStream();
   return pStream ? pStream->GetDict()->GetDictFor("Params") : nullptr;
+}
+
+// EmbedPDF(baidu-large-attachment-64bit): peek stream dictionary and /Params
+// without reading stream payload bytes (preserves HTTP Range / O(1) memory).
+RetainPtr<const CPDF_Dictionary> CPDF_FileSpec::PeekFileStreamDict() const {
+  const CPDF_Dictionary* dict = obj_->AsDictionary();
+  if (!dict) {
+    return nullptr;
+  }
+
+  RetainPtr<const CPDF_Dictionary> pFiles = dict->GetDictFor("EF");
+  if (!pFiles) {
+    return nullptr;
+  }
+
+  static constexpr std::array<const char*, 5> kKeys = {
+      {"UF", "F", "DOS", "Mac", "Unix"}};
+  const size_t end = dict->GetByteStringFor("FS") == "URL" ? 2 : std::size(kKeys);
+  for (size_t i = 0; i < end; ++i) {
+    ByteStringView key = kKeys[i];
+    if (dict->GetUnicodeTextFor(key).IsEmpty()) {
+      continue;
+    }
+    RetainPtr<const CPDF_Object> raw = pFiles->GetObjectFor(key);
+    if (!raw) {
+      continue;
+    }
+    if (const CPDF_Reference* ref = raw->AsReference()) {
+      if (RetainPtr<const CPDF_Dictionary> peeked = ref->PeekTargetDict()) {
+        return peeked;
+      }
+    }
+    if (RetainPtr<const CPDF_Stream> pStream = pFiles->GetStreamFor(key)) {
+      return pStream->GetDict();
+    }
+  }
+  return nullptr;
+}
+
+RetainPtr<const CPDF_Dictionary> CPDF_FileSpec::PeekParamsDict() const {
+  RetainPtr<const CPDF_Dictionary> stream_dict = PeekFileStreamDict();
+  if (!stream_dict) {
+    return nullptr;
+  }
+  RetainPtr<const CPDF_Object> params = stream_dict->GetObjectFor("Params");
+  if (!params) {
+    return nullptr;
+  }
+  if (const CPDF_Reference* ref = params->AsReference()) {
+    if (RetainPtr<const CPDF_Dictionary> peeked = ref->PeekTargetDict()) {
+      return peeked;
+    }
+  }
+  return stream_dict->GetDictFor("Params");
 }
 
 RetainPtr<CPDF_Dictionary> CPDF_FileSpec::GetMutableParamsDict() {

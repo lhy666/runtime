@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstring>
 #include <optional>
 #include <stack>
 #include <utility>
@@ -28,6 +29,7 @@
 #include "core/fxcrt/check.h"
 #include "core/fxcrt/check_op.h"
 #include "core/fxcrt/epdf_secure_random.h"
+#include "core/fxcrt/fx_stream.h"
 #include "core/fxcrt/notreached.h"
 #include "core/fxcrt/span_util.h"
 #include "core/fxcrt/stl_util.h"
@@ -42,6 +44,163 @@ struct AESCryptContext {
   uint32_t block_offset_;
   CRYPT_aes_context context_;
   std::array<uint8_t, 16> block_;
+};
+
+// EmbedPDF(baidu-large-attachment-64bit): seekable O(1)-memory AES-CBC stream
+// wrapper over an encrypted file-backed stream.
+class AesCbcDecryptedSubStream final : public IFX_SeekableReadStream {
+ public:
+  CONSTRUCT_VIA_MAKE_RETAIN;
+
+  FX_FILESIZE GetSize() override {
+    return static_cast<FX_FILESIZE>(plaintext_size_);
+  }
+
+  IFX_SeekableReadStream* GetUnderlyingStream() override {
+    return backing_->GetUnderlyingStream();
+  }
+
+  bool IsSelfContained() const override { return backing_->IsSelfContained(); }
+
+  bool ReadBlockAtOffset(pdfium::span<uint8_t> buffer,
+                         FX_FILESIZE offset) override {
+    if (offset < 0) {
+      return false;
+    }
+    const uint64_t start = static_cast<uint64_t>(offset);
+    if (start > plaintext_size_ || buffer.size() > plaintext_size_ - start) {
+      return false;
+    }
+    if (buffer.empty()) {
+      return true;
+    }
+
+    static constexpr uint64_t kMaxBlocksPerChunk = 16384;  // 256 KiB plaintext
+    const uint64_t end = start + buffer.size();
+    const uint64_t first_block = start / 16;
+    const uint64_t last_block = (end - 1) / 16;
+
+    DataVector<uint8_t> cipher_buf;
+    DataVector<uint8_t> plain_buf;
+    CRYPT_aes_context aes_ctx = {};
+    CRYPT_AESSetKey(&aes_ctx, pdfium::span(key_).first(key_len_));
+
+    uint64_t blk = first_block;
+    while (blk <= last_block) {
+      const uint64_t count =
+          std::min<uint64_t>(kMaxBlocksPerChunk, last_block - blk + 1);
+      const size_t cipher_bytes = static_cast<size_t>((count + 1) * 16);
+      const size_t plain_bytes = static_cast<size_t>(count * 16);
+      cipher_buf.resize(cipher_bytes);
+      plain_buf.resize(plain_bytes);
+      if (!backing_->ReadBlockAtOffset(cipher_buf,
+                                       static_cast<FX_FILESIZE>(blk * 16))) {
+        return false;
+      }
+      auto cipher_span = pdfium::span(cipher_buf);
+      CRYPT_AESSetIV(&aes_ctx, cipher_span.first<16>());
+      CRYPT_AESDecrypt(&aes_ctx, plain_buf, cipher_span.subspan<16>());
+
+      const uint64_t win_start = blk * 16;
+      const uint64_t win_end = win_start + plain_bytes;
+      const uint64_t copy_start = std::max(start, win_start);
+      const uint64_t copy_end = std::min(end, win_end);
+      const size_t copy_len = static_cast<size_t>(copy_end - copy_start);
+      const size_t src_off = static_cast<size_t>(copy_start - win_start);
+      const size_t dst_off = static_cast<size_t>(copy_start - start);
+      fxcrt::Copy(pdfium::span(plain_buf).subspan(src_off, copy_len),
+                  buffer.subspan(dst_off, copy_len));
+      blk += count;
+    }
+    return true;
+  }
+
+ private:
+  AesCbcDecryptedSubStream(RetainPtr<IFX_SeekableReadStream> backing,
+                           const std::array<uint8_t, 32>& key,
+                           size_t key_len,
+                           uint64_t plaintext_size)
+      : backing_(std::move(backing)),
+        key_(key),
+        key_len_(key_len),
+        plaintext_size_(plaintext_size) {}
+  ~AesCbcDecryptedSubStream() override = default;
+
+  RetainPtr<IFX_SeekableReadStream> backing_;
+  std::array<uint8_t, 32> key_;
+  size_t key_len_;
+  uint64_t plaintext_size_;
+};
+
+// EmbedPDF(baidu-large-attachment-64bit): O(1)-memory RC4 stream wrapper with
+// rolling sequential cursor and reset fallback on backward seeks.
+class Rc4DecryptedSubStream final : public IFX_SeekableReadStream {
+ public:
+  CONSTRUCT_VIA_MAKE_RETAIN;
+
+  FX_FILESIZE GetSize() override { return size_; }
+
+  IFX_SeekableReadStream* GetUnderlyingStream() override {
+    return backing_->GetUnderlyingStream();
+  }
+
+  bool IsSelfContained() const override { return backing_->IsSelfContained(); }
+
+  bool ReadBlockAtOffset(pdfium::span<uint8_t> buffer,
+                         FX_FILESIZE offset) override {
+    if (offset < 0 || offset > size_ ||
+        static_cast<FX_FILESIZE>(buffer.size()) > size_ - offset) {
+      return false;
+    }
+    if (buffer.empty()) {
+      return true;
+    }
+    if (offset < cursor_) {
+      CryptArcFourSetup(&ctx_, pdfium::span(key_).first(key_len_));
+      cursor_ = 0;
+    }
+    if (offset > cursor_) {
+      static constexpr size_t kSkipChunk = 64 * 1024;
+      DataVector<uint8_t> scratch(
+          static_cast<size_t>(std::min<FX_FILESIZE>(kSkipChunk, offset - cursor_)));
+      while (cursor_ < offset) {
+        const size_t step = static_cast<size_t>(
+            std::min<FX_FILESIZE>(scratch.size(), offset - cursor_));
+        auto slice = pdfium::span(scratch).first(step);
+        if (!backing_->ReadBlockAtOffset(slice, cursor_)) {
+          return false;
+        }
+        CryptArcFourCrypt(&ctx_, slice);
+        cursor_ += static_cast<FX_FILESIZE>(step);
+      }
+    }
+    if (!backing_->ReadBlockAtOffset(buffer, offset)) {
+      return false;
+    }
+    CryptArcFourCrypt(&ctx_, buffer);
+    cursor_ += static_cast<FX_FILESIZE>(buffer.size());
+    return true;
+  }
+
+ private:
+  Rc4DecryptedSubStream(RetainPtr<IFX_SeekableReadStream> backing,
+                        const std::array<uint8_t, 16>& key,
+                        size_t key_len,
+                        FX_FILESIZE size)
+      : backing_(std::move(backing)),
+        key_(key),
+        key_len_(key_len),
+        size_(size) {
+    CryptArcFourSetup(&ctx_, pdfium::span(key_).first(key_len_));
+  }
+  ~Rc4DecryptedSubStream() override = default;
+
+  RetainPtr<IFX_SeekableReadStream> backing_;
+  std::array<uint8_t, 16> key_;
+  size_t key_len_;
+  FX_FILESIZE size_;
+  FX_FILESIZE cursor_ = 0;
+  CryptRc4Context ctx_ = {};
 };
 
 }  // namespace
@@ -157,6 +316,135 @@ std::optional<DataVector<uint8_t>> CPDF_CryptoHandler::EncryptContent(
   DataVector<uint8_t> dest(source.begin(), source.end());
   CryptArcFourCryptBlock(dest, pdfium::span(realkey).first(realkeylen));
   return dest;
+}
+
+// EmbedPDF(baidu-large-attachment-64bit): exact encrypted stream length for
+// streaming save (preserving 0-byte empty stream behavior).
+uint64_t CPDF_CryptoHandler::EncryptedSize(uint64_t plain_size) const {
+  if (plain_size == 0 || cipher_ == Cipher::kNone || cipher_ == Cipher::kRC4) {
+    return plain_size;
+  }
+  if (cipher_ == Cipher::kAES || cipher_ == Cipher::kAES2) {
+    return 16 + ((plain_size / 16) + 1) * 16;
+  }
+  return plain_size;
+}
+
+// EmbedPDF(baidu-large-attachment-64bit): stream-encrypt a file-backed stream
+// directly to |archive| in fixed 256 KiB chunks.
+bool CPDF_CryptoHandler::EncryptStreamToArchive(
+    uint32_t objnum,
+    uint32_t gennum,
+    const CPDF_Stream* src,
+    IFX_ArchiveStream* archive) const {
+  if (!src || !archive) {
+    return false;
+  }
+  const uint64_t raw_size = static_cast<uint64_t>(src->GetRawSize());
+  if (raw_size == 0) {
+    return true;
+  }
+
+  static constexpr size_t kChunkBytes = 256 * 1024;  // multiple of 16 bytes
+  DataVector<uint8_t> plain_buf(
+      static_cast<size_t>(std::min<uint64_t>(kChunkBytes, raw_size)));
+
+  if (cipher_ == Cipher::kNone) {
+    uint64_t offset = 0;
+    while (offset < raw_size) {
+      const size_t step = static_cast<size_t>(
+          std::min<uint64_t>(plain_buf.size(), raw_size - offset));
+      auto slice = pdfium::span(plain_buf).first(step);
+      if (!src->ReadRawBlock(slice, static_cast<FX_FILESIZE>(offset)) ||
+          !archive->WriteBlock(slice)) {
+        return false;
+      }
+      offset += step;
+    }
+    return true;
+  }
+
+  std::array<uint8_t, 16> realkey = {};
+  size_t realkeylen = realkey.size();
+  const bool requires_derivation =
+      RequiresPerObjectKeyDerivation(cipher_, key_len_);
+  if (requires_derivation) {
+    std::array<uint8_t, 32> key1 = {};
+    PopulateKey(objnum, gennum, key1);
+    if (cipher_ == Cipher::kAES) {
+      fxcrt::Copy(ByteStringView("sAlT").unsigned_span(),
+                  pdfium::span(key1).subspan(key_len_ + 5));
+    }
+    const size_t len = cipher_ == Cipher::kAES ? key_len_ + 9 : key_len_ + 5;
+    CryptMd5Generate(pdfium::span(key1).first(len), realkey);
+    realkeylen = std::min(key_len_ + 5, realkeylen);
+  }
+
+  if (cipher_ == Cipher::kAES || cipher_ == Cipher::kAES2) {
+    CRYPT_aes_context aes_ctx = {};
+    if (requires_derivation) {
+      CRYPT_AESSetKey(&aes_ctx, pdfium::span(realkey).first(key_len_));
+    } else {
+      CRYPT_AESSetKey(&aes_ctx, pdfium::span(encrypt_key_).first(key_len_));
+    }
+
+    std::array<uint8_t, 16> iv = {};
+    if (!EPDF_FillSecureRandom(iv) || !archive->WriteBlock(iv)) {
+      return false;
+    }
+    CRYPT_AESSetIV(&aes_ctx, iv);
+
+    const size_t tail_bytes = static_cast<size_t>(raw_size % 16);
+    const uint64_t aligned_bytes = raw_size - tail_bytes;
+    DataVector<uint8_t> cipher_buf(plain_buf.size());
+
+    uint64_t offset = 0;
+    while (offset < aligned_bytes) {
+      const size_t step = static_cast<size_t>(
+          std::min<uint64_t>(plain_buf.size(), aligned_bytes - offset));
+      auto in_slice = pdfium::span(plain_buf).first(step);
+      auto out_slice = pdfium::span(cipher_buf).first(step);
+      if (!src->ReadRawBlock(in_slice, static_cast<FX_FILESIZE>(offset))) {
+        return false;
+      }
+      CRYPT_AESEncrypt(&aes_ctx, out_slice, in_slice);
+      if (!archive->WriteBlock(out_slice)) {
+        return false;
+      }
+      offset += step;
+    }
+
+    std::array<uint8_t, 16> pad_in = {};
+    if (tail_bytes > 0) {
+      if (!src->ReadRawBlock(pdfium::span(pad_in).first(tail_bytes),
+                             static_cast<FX_FILESIZE>(aligned_bytes))) {
+        return false;
+      }
+    }
+    std::ranges::fill(pdfium::span(pad_in).subspan(tail_bytes),
+                      static_cast<uint8_t>(16 - tail_bytes));
+    std::array<uint8_t, 16> pad_out = {};
+    CRYPT_AESEncrypt(&aes_ctx, pad_out, pad_in);
+    return archive->WriteBlock(pad_out);
+  }
+
+  CryptRc4Context rc4_ctx = {};
+  CryptArcFourSetup(&rc4_ctx, pdfium::span(realkey).first(realkeylen));
+  uint64_t offset = 0;
+  while (offset < raw_size) {
+    const size_t step = static_cast<size_t>(
+        std::min<uint64_t>(plain_buf.size(), raw_size - offset));
+    auto slice = pdfium::span(plain_buf).first(step);
+    if (!src->ReadRawBlock(slice, static_cast<FX_FILESIZE>(offset))) {
+      return false;
+    }
+    CryptArcFourCrypt(&rc4_ctx, slice);
+    if (!archive->WriteBlock(slice)) {
+      return false;
+    }
+    offset += step;
+  }
+  return true;
 }
 
 void* CPDF_CryptoHandler::DecryptStart(uint32_t objnum, uint32_t gennum) {
@@ -333,6 +621,71 @@ bool CPDF_CryptoHandler::DecryptObjectTree(RetainPtr<CPDF_Object> object) {
       if (child->IsStream()) {
         // TODO(art-snake): Move decryption into the CPDF_Stream class.
         CPDF_Stream* stream = child->AsMutableStream();
+        // EmbedPDF(baidu-large-attachment-64bit): wrap large file-backed
+        // streams in an O(1)-memory seekable/streaming decrypting view instead
+        // of materializing the entire stream in RAM.
+        if (stream->IsFileBased() &&
+            static_cast<FX_FILESIZE>(stream->GetRawSize()) >
+                CPDF_Stream::kLazyFileStreamThreshold &&
+            cipher_ != Cipher::kNone && stream->BackingView()) {
+          const uint64_t raw_size = stream->GetRawSize();
+          RetainPtr<IFX_SeekableReadStream> backing = stream->BackingView();
+          if (cipher_ == Cipher::kAES || cipher_ == Cipher::kAES2) {
+            const uint64_t aligned_size = raw_size - (raw_size % 16);
+            if (aligned_size < 32) {
+              stream->SetData({});
+              continue;
+            }
+            std::array<uint8_t, 32> key_buf = {};
+            if (RequiresPerObjectKeyDerivation(cipher_, key_len_)) {
+              std::array<uint8_t, 48> key1 = {};
+              PopulateKey(obj_num, gen_num, key1);
+              fxcrt::Copy(ByteStringView("sAlT").unsigned_span(),
+                          pdfium::span(key1).subspan(key_len_ + 5));
+              std::array<uint8_t, 16> derived = {};
+              CryptMd5Generate(pdfium::span(key1).first(key_len_ + 9), derived);
+              fxcrt::Copy(derived, key_buf);
+            } else {
+              fxcrt::Copy(pdfium::span(encrypt_key_).first(key_len_), key_buf);
+            }
+            std::array<uint8_t, 32> tail = {};
+            if (!backing->ReadBlockAtOffset(
+                    tail, static_cast<FX_FILESIZE>(aligned_size - 32))) {
+              stream->SetData({});
+              continue;
+            }
+            CRYPT_aes_context aes_ctx = {};
+            CRYPT_AESSetKey(&aes_ctx, pdfium::span(key_buf).first(key_len_));
+            CRYPT_AESSetIV(&aes_ctx, pdfium::span(tail).first<16>());
+            std::array<uint8_t, 16> last_pt = {};
+            CRYPT_AESDecrypt(&aes_ctx, last_pt, pdfium::span(tail).subspan<16>());
+            const size_t final_kept =
+                last_pt.back() < 16 ? static_cast<size_t>(16 - last_pt.back())
+                                    : 0;
+            const uint64_t plaintext_size = (aligned_size - 32) + final_kept;
+            if (plaintext_size == 0) {
+              stream->SetData({});
+            } else {
+              stream->ReplaceFileViewAndLength(
+                  pdfium::MakeRetain<AesCbcDecryptedSubStream>(
+                      std::move(backing), key_buf, key_len_, plaintext_size));
+            }
+            continue;
+          }
+
+          // Cipher::kRC4
+          std::array<uint8_t, 48> key1 = {};
+          PopulateKey(obj_num, gen_num, key1);
+          std::array<uint8_t, 16> realkey = {};
+          CryptMd5Generate(pdfium::span(key1).first(key_len_ + 5), realkey);
+          const size_t realkeylen = std::min(key_len_ + 5, realkey.size());
+          stream->ReplaceFileViewAndLength(
+              pdfium::MakeRetain<Rc4DecryptedSubStream>(
+                  std::move(backing), realkey, realkeylen,
+                  static_cast<FX_FILESIZE>(raw_size)));
+          continue;
+        }
+
         auto stream_access =
             pdfium::MakeRetain<CPDF_StreamAcc>(pdfium::WrapRetain(stream));
         stream_access->LoadAllDataRaw();

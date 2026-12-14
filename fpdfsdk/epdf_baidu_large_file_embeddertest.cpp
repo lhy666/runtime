@@ -7,7 +7,9 @@
 // streams (10.5 GiB), and EPDFBaidu_SigDigestPathRange.
 
 #include "public/epdf_baidu_file.h"
+#include "public/epdf_baidu_attachment.h"
 #include "public/epdf_baidu_range.h"
+#include "public/epdf_baidu_security.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -20,22 +22,34 @@
 #include <vector>
 
 #include "build/build_config.h"
+#include "core/fdrm/fx_crypt.h"
 #include "core/fdrm/fx_crypt_sha.h"
 #include "core/fpdfapi/edit/cpdf_creator.h"
+#include "core/fpdfapi/parser/cpdf_array.h"
 #include "core/fpdfapi/parser/cpdf_document.h"
+#include "core/fpdfapi/parser/cpdf_name.h"
+#include "core/fpdfapi/parser/cpdf_number.h"
+#include "core/fpdfapi/parser/cpdf_security_handler.h"
+#include "core/fpdfapi/parser/cpdf_stream.h"
+#include "core/fpdfapi/parser/cpdf_string.h"
+#include "core/fpdfdoc/cpdf_filespec.h"
 #include "core/fxcrt/cfx_read_only_span_stream.h"
 #include "core/fxcrt/data_vector.h"
 #include "core/fxcrt/fx_stream.h"
 #include "core/fxcrt/retain_ptr.h"
 #include "fpdfsdk/cpdfsdk_helpers.h"
 #include "public/cpp/fpdf_scopers.h"
+#include "public/epdf_attachment.h"
 #include "public/epdf_digest.h"
 #include "public/epdf_layer.h"
 #include "public/epdf_save.h"
+#include "public/epdf_view.h"
 #include "public/fpdf_annot.h"
+#include "public/fpdf_attachment.h"
 #include "public/fpdf_edit.h"
 #include "public/fpdfview.h"
 #include "testing/embedder_test.h"
+#include "testing/fx_string_testhelpers.h"
 
 #if BUILDFLAG(IS_POSIX)
 #include <fcntl.h>
@@ -703,6 +717,584 @@ TEST_F(EPDFBaiduLargeFileEmbedderTest, RangeStream5GiBOnDemandAndProber) {
   EPDFBaidu_RangeStreamDestroy(stream);
   EPDFBaidu_RangeCoordinatorDestroy(coordinator);
   close(src_fd);
+}
+
+TEST_F(EPDFBaiduLargeFileEmbedderTest,
+       Attachment64BitLengthsAndAdaptivePassthrough) {
+  ScopedTempDir tmp;
+  ASSERT_TRUE(tmp.IsValid());
+
+  // 1. Create an incompressible pseudo-random file (~512 KiB) and a
+  //    compressible text file (~512 KiB), plus a 2.1 GiB sparse zero file
+  //    (compresses to ~2 MiB via Flate so the test runs fast on any disk).
+  const std::string rand_path = tmp.Child("rand.bin");
+  const std::string comp_path = tmp.Child("comp.txt");
+  const std::string sparse_path = tmp.Child("sparse_2g.bin");
+  const std::string rand_tmp = tmp.Child("rand.tmp");
+  const std::string comp_tmp = tmp.Child("comp.tmp");
+  const std::string sparse_tmp = tmp.Child("sparse.tmp");
+  const std::string out_pdf = tmp.Child("attachments.pdf");
+
+  {
+    FILE* fp = fopen(rand_path.c_str(), "wb");
+    ASSERT_TRUE(fp);
+    uint32_t seed = 0x12345678u;
+    std::vector<uint8_t> buf(512 * 1024);
+    for (uint8_t& b : buf) {
+      seed = seed * 1664525u + 1013904223u;
+      b = static_cast<uint8_t>(seed >> 24);
+    }
+    ASSERT_EQ(buf.size(), fwrite(buf.data(), 1, buf.size(), fp));
+    fclose(fp);
+  }
+  {
+    FILE* fp = fopen(comp_path.c_str(), "wb");
+    ASSERT_TRUE(fp);
+    std::vector<uint8_t> buf(512 * 1024, 'A');
+    ASSERT_EQ(buf.size(), fwrite(buf.data(), 1, buf.size(), fp));
+    fclose(fp);
+  }
+  constexpr uint64_t kTwoPointOneGiB =
+      2ULL * 1024ULL * 1024ULL * 1024ULL + 128ULL * 1024ULL * 1024ULL;
+  {
+    int fd = open(sparse_path.c_str(), O_CREAT | O_RDWR | O_TRUNC, 0644);
+    ASSERT_GE(fd, 0);
+    ASSERT_EQ(0, ftruncate(fd, static_cast<off_t>(kTwoPointOneGiB)));
+    close(fd);
+  }
+
+  ScopedFPDFDocument doc(FPDF_CreateNewDocument());
+  ASSERT_TRUE(doc);
+  ScopedFPDFPage page(FPDFPage_New(doc.get(), 0, 612, 792));
+  ASSERT_TRUE(page);
+  EXPECT_TRUE(FPDFPage_GenerateContent(page.get()));
+  page.reset();
+
+  const std::string base_pdf = tmp.Child("base.pdf");
+  int save_status = 0;
+  ASSERT_TRUE(EPDFBaidu_SaveAsCopyToPathEx(doc.get(), base_pdf.c_str(),
+                                           FPDF_NO_INCREMENTAL, &save_status));
+  doc.reset();
+
+  EPDF_BASE_DOCUMENT base =
+      EPDFBaidu_LoadBaseDocumentFromPath(base_pdf.c_str(), nullptr);
+  ASSERT_TRUE(base);
+  EPDFLayerOpenStatus open_status = EPDFLayerOpenStatus_kOpenFailed;
+  ScopedFPDFDocument layer(
+      EPDFLayer_OpenLayer(base, nullptr, nullptr, &open_status));
+  ASSERT_TRUE(layer);
+  ASSERT_TRUE(EPDFLayer_BeginTransaction(layer.get()));
+
+  char rand_sha[65] = {};
+  char comp_sha[65] = {};
+  char sparse_sha[65] = {};
+  int st = -1;
+
+  {
+    ScopedFPDFWideString name = GetFPDFWideString(L"rand.bin");
+    FPDF_ATTACHMENT att = FPDFDoc_AddAttachment(layer.get(), name.get());
+    ASSERT_TRUE(att);
+    ASSERT_TRUE(EPDFBaidu_AttachmentWriteFromPath(
+        layer.get(), att, rand_path.c_str(), rand_tmp.c_str(), rand_sha,
+        sizeof(rand_sha), &st));
+    EXPECT_EQ(0, st);
+    EXPECT_TRUE(EPDFAttachment_SetSubtype(att, "application/octet-stream"));
+    EXPECT_EQ(0, access(rand_tmp.c_str(), F_OK));
+    // Verify adaptive sampler skipped Flate for incompressible random data.
+    CPDF_FileSpec spec(pdfium::WrapRetain(CPDFObjectFromFPDFAttachment(att)));
+    RetainPtr<const CPDF_Stream> fstream = spec.GetFileStream();
+    ASSERT_TRUE(fstream);
+    EXPECT_FALSE(fstream->HasFilter());
+    EXPECT_TRUE(fstream->passthrough_unfiltered());
+  }
+  {
+    ScopedFPDFWideString name = GetFPDFWideString(L"comp.txt");
+    FPDF_ATTACHMENT att = FPDFDoc_AddAttachment(layer.get(), name.get());
+    ASSERT_TRUE(att);
+    ASSERT_TRUE(EPDFBaidu_AttachmentWriteFromPath(
+        layer.get(), att, comp_path.c_str(), comp_tmp.c_str(), comp_sha,
+        sizeof(comp_sha), &st));
+    EXPECT_EQ(0, st);
+    CPDF_FileSpec spec(pdfium::WrapRetain(CPDFObjectFromFPDFAttachment(att)));
+    RetainPtr<const CPDF_Stream> fstream = spec.GetFileStream();
+    ASSERT_TRUE(fstream);
+    EXPECT_TRUE(fstream->HasFilter());
+  }
+  {
+    ScopedFPDFWideString name = GetFPDFWideString(L"sparse_2g.bin");
+    FPDF_ATTACHMENT att = FPDFDoc_AddAttachment(layer.get(), name.get());
+    ASSERT_TRUE(att);
+    ASSERT_TRUE(EPDFBaidu_AttachmentWriteFromPath(
+        layer.get(), att, sparse_path.c_str(), sparse_tmp.c_str(), sparse_sha,
+        sizeof(sparse_sha), &st));
+    EXPECT_EQ(0, st);
+  }
+  ASSERT_TRUE(EPDFLayer_CommitTransaction(layer.get()));
+  ASSERT_TRUE(EPDFBaidu_SaveAsCopyToPathEx(layer.get(), out_pdf.c_str(),
+                                           FPDF_NO_INCREMENTAL, &save_status));
+
+  layer.reset();
+  EPDF_ReleaseBaseDocument(base);
+
+  // SelfDeletingFileStream must have deleted all temporary backing files.
+  EXPECT_NE(0, access(rand_tmp.c_str(), F_OK));
+  EXPECT_NE(0, access(comp_tmp.c_str(), F_OK));
+  EXPECT_NE(0, access(sparse_tmp.c_str(), F_OK));
+
+  // Reopen saved PDF and verify 64-bit metadata, extraction & SHA-256.
+  EPDF_BASE_DOCUMENT reopened_base =
+      EPDFBaidu_LoadBaseDocumentFromPath(out_pdf.c_str(), nullptr);
+  ASSERT_TRUE(reopened_base);
+  ScopedFPDFDocument reopened(
+      EPDFLayer_OpenLayer(reopened_base, nullptr, nullptr, &open_status));
+  ASSERT_TRUE(reopened);
+  EXPECT_EQ(3, FPDFDoc_GetAttachmentCount(reopened.get()));
+
+  // Check rand.bin stayed unfiltered in the saved PDF too.
+  {
+    int idx = EPDFDoc_GetAttachmentIndexByKey(
+        reopened.get(), GetFPDFWideString(L"rand.bin").get());
+    ASSERT_GE(idx, 0);
+    FPDF_ATTACHMENT att = FPDFDoc_GetAttachment(reopened.get(), idx);
+    ASSERT_TRUE(att);
+    uint64_t sz = 0;
+    EXPECT_TRUE(EPDFBaidu_AttachmentGetSize64(att, &sz));
+    EXPECT_EQ(512ULL * 1024ULL, sz);
+    const std::string ext_path = tmp.Child("rand_out.bin");
+    uint64_t out_sz = 0;
+    char ext_sha[65] = {};
+    ASSERT_TRUE(EPDFBaidu_AttachmentExtractToPath64(
+        att, ext_path.c_str(), 0, &out_sz, ext_sha, sizeof(ext_sha), &st));
+    EXPECT_EQ(512ULL * 1024ULL, out_sz);
+    EXPECT_STREQ(rand_sha, ext_sha);
+    EXPECT_EQ(ReadWholeFile(rand_path), ReadWholeFile(ext_path));
+    CPDF_FileSpec spec(pdfium::WrapRetain(CPDFObjectFromFPDFAttachment(att)));
+    RetainPtr<const CPDF_Stream> fstream = spec.GetFileStream();
+    ASSERT_TRUE(fstream);
+    EXPECT_FALSE(fstream->HasFilter());
+    EXPECT_TRUE(fstream->IsFileBased());
+  }
+
+  // Check sparse_2g.bin 64-bit >2 GiB size & digest without OOM/truncation.
+  {
+    int idx = EPDFDoc_GetAttachmentIndexByKey(
+        reopened.get(), GetFPDFWideString(L"sparse_2g.bin").get());
+    ASSERT_GE(idx, 0);
+    FPDF_ATTACHMENT att = FPDFDoc_GetAttachment(reopened.get(), idx);
+    ASSERT_TRUE(att);
+    uint64_t sz = 0;
+    EXPECT_TRUE(EPDFBaidu_AttachmentGetSize64(att, &sz));
+    EXPECT_EQ(kTwoPointOneGiB, sz);
+    char digest_sha[65] = {};
+    ASSERT_TRUE(EPDFBaidu_AttachmentDigestSha256(att, 0, digest_sha,
+                                                 sizeof(digest_sha), &st));
+    EXPECT_EQ(0, st);
+    EXPECT_STREQ(sparse_sha, digest_sha);
+  }
+
+  reopened.reset();
+  EPDF_ReleaseBaseDocument(reopened_base);
+}
+
+TEST_F(EPDFBaiduLargeFileEmbedderTest,
+       AttachmentMetadataPeekReadsZeroStreamBodyBytes) {
+  ScopedTempDir tmp;
+  ASSERT_TRUE(tmp.IsValid());
+
+  const std::string src_path = tmp.Child("payload_2m.bin");
+  const std::string tmp_path = tmp.Child("payload_2m.tmp");
+  const std::string pdf_path = tmp.Child("peek_test.pdf");
+  {
+    FILE* fp = fopen(src_path.c_str(), "wb");
+    ASSERT_TRUE(fp);
+    uint32_t seed = 0xCAFEBABEu;
+    std::vector<uint8_t> buf(2 * 1024 * 1024);
+    for (uint8_t& b : buf) {
+      seed = seed * 1664525u + 1013904223u;
+      b = static_cast<uint8_t>(seed >> 24);
+    }
+    ASSERT_EQ(buf.size(), fwrite(buf.data(), 1, buf.size(), fp));
+    fclose(fp);
+  }
+
+  ScopedFPDFDocument doc(FPDF_CreateNewDocument());
+  ASSERT_TRUE(doc);
+  ScopedFPDFPage page(FPDFPage_New(doc.get(), 0, 612, 792));
+  ASSERT_TRUE(page);
+  EXPECT_TRUE(FPDFPage_GenerateContent(page.get()));
+  page.reset();
+
+  ScopedFPDFWideString name = GetFPDFWideString(L"payload_2m.bin");
+  FPDF_ATTACHMENT att = FPDFDoc_AddAttachment(doc.get(), name.get());
+  ASSERT_TRUE(att);
+  int st = -1;
+  char sha[65] = {};
+  ASSERT_TRUE(EPDFBaidu_AttachmentWriteFromPath(
+      doc.get(), att, src_path.c_str(), tmp_path.c_str(), sha, sizeof(sha),
+      &st));
+  ASSERT_TRUE(EPDFAttachment_SetSubtype(att, "application/octet-stream"));
+  int save_status = 0;
+  ASSERT_TRUE(EPDFBaidu_SaveAsCopyToPathEx(doc.get(), pdf_path.c_str(),
+                                           FPDF_NO_INCREMENTAL, &save_status));
+  doc.reset();
+
+  // Open via RangeCoordinator + RangeStream where only sparse ranges are fed
+  // on demand, and count bytes fetched while listing attachment metadata.
+  const std::string pdf_bytes = ReadWholeFile(pdf_path);
+  const std::string cache_path = tmp.Child("peek_cache.bin");
+  ASSERT_GT(pdf_bytes.size(), 2ULL * 1024ULL * 1024ULL);
+  constexpr uint32_t kChunkSize = 16 * 1024;
+  FPDF_BOOL already_populated = false;
+  void* coordinator = EPDFBaidu_RangeCoordinatorCreate(
+      cache_path.c_str(), pdf_bytes.size(), kChunkSize, &already_populated);
+  ASSERT_TRUE(coordinator);
+  EXPECT_FALSE(already_populated);
+  void* stream = EPDFBaidu_RangeStreamCreate(coordinator);
+  ASSERT_TRUE(stream);
+
+  uint64_t fetched_bytes = 0;
+  std::thread fetcher([&]() {
+    uint64_t req_id = 0;
+    uint64_t req_off = 0;
+    uint64_t req_len = 0;
+    while (EPDFBaidu_RangeCoordinatorWaitForRequest(coordinator, &req_id,
+                                                  &req_off, &req_len)) {
+      const size_t avail = req_off < pdf_bytes.size()
+                               ? static_cast<size_t>((std::min<uint64_t>)(
+                                     req_len, pdf_bytes.size() - req_off))
+                               : 0;
+      if (avail > 0) {
+        fetched_bytes += avail;
+        EPDFBaidu_RangeCoordinatorWriteRange(coordinator, req_off,
+                                             pdf_bytes.data() + req_off,
+                                             static_cast<unsigned int>(avail));
+      } else {
+        EPDFBaidu_RangeCoordinatorFailRequest(coordinator, req_id,
+                                              EPDF_BAIDU_RANGE_ERR_IO, 0);
+      }
+    }
+  });
+
+  EPDF_BASE_DOCUMENT base =
+      EPDFBaidu_LoadBaseDocumentFromRangeStream(stream, nullptr);
+  ASSERT_TRUE(base);
+  EPDFLayerOpenStatus open_status = EPDFLayerOpenStatus_kOpenFailed;
+  ScopedFPDFDocument layer(
+      EPDFLayer_OpenLayer(base, nullptr, nullptr, &open_status));
+  ASSERT_TRUE(layer);
+
+  EXPECT_EQ(1, FPDFDoc_GetAttachmentCount(layer.get()));
+  FPDF_ATTACHMENT opened_att = FPDFDoc_GetAttachment(layer.get(), 0);
+  ASSERT_TRUE(opened_att);
+  unsigned long sub_len = FPDFAttachment_GetSubtype(opened_att, nullptr, 0);
+  EXPECT_GT(sub_len, 2u);
+  uint64_t sz = 0;
+  EXPECT_TRUE(EPDFBaidu_AttachmentGetSize64(opened_att, &sz));
+  EXPECT_EQ(2ULL * 1024ULL * 1024ULL, sz);
+  EXPECT_TRUE(FPDFAttachment_HasKey(opened_att, "CheckSum"));
+
+  // Listing metadata must NOT fetch the 2 MiB attachment body.
+  EXPECT_LT(fetched_bytes, 256ULL * 1024ULL);
+
+  layer.reset();
+  EPDF_ReleaseBaseDocument(base);
+  EPDFBaidu_RangeCoordinatorAbort(coordinator, EPDF_BAIDU_RANGE_ERR_ABORTED);
+  fetcher.join();
+  EPDFBaidu_RangeStreamDestroy(stream);
+  EPDFBaidu_RangeCoordinatorDestroy(coordinator);
+}
+
+TEST_F(EPDFBaiduLargeFileEmbedderTest, AttachmentEncryptedStreamingRoundTrip) {
+  ScopedTempDir tmp;
+  ASSERT_TRUE(tmp.IsValid());
+
+  const std::string src_path = tmp.Child("secret_src.bin");
+  const std::string base_pdf = tmp.Child("enc_base.pdf");
+  {
+    FILE* fp = fopen(src_path.c_str(), "wb");
+    ASSERT_TRUE(fp);
+    // 256 KiB + 7 bytes (non-16-byte-multiple exercises AES PKCS#7 tail)
+    uint32_t seed = 0xDEADBEEFu;
+    std::vector<uint8_t> buf(256 * 1024 + 7);
+    for (uint8_t& b : buf) {
+      seed = seed * 1664525u + 1013904223u;
+      b = static_cast<uint8_t>(seed >> 24);
+    }
+    ASSERT_EQ(buf.size(), fwrite(buf.data(), 1, buf.size(), fp));
+    fclose(fp);
+  }
+  {
+    ScopedFPDFDocument doc(FPDF_CreateNewDocument());
+    ASSERT_TRUE(doc);
+    ScopedFPDFPage page(FPDFPage_New(doc.get(), 0, 612, 792));
+    ASSERT_TRUE(page);
+    EXPECT_TRUE(FPDFPage_GenerateContent(page.get()));
+    page.reset();
+    int save_status = 0;
+    ASSERT_TRUE(EPDFBaidu_SaveAsCopyToPathEx(doc.get(), base_pdf.c_str(),
+                                             FPDF_NO_INCREMENTAL, &save_status));
+  }
+
+  for (int mode : {3, 4, 6}) {  // 3 = RC4-128, 4 = AES-128, 6 = AES-256
+    SCOPED_TRACE(mode);
+    const std::string enc_pdf =
+        tmp.Child("enc_" + std::to_string(mode) + ".pdf");
+    const std::string att_tmp =
+        tmp.Child("enc_" + std::to_string(mode) + ".tmp");
+    const std::string ext_path =
+        tmp.Child("enc_" + std::to_string(mode) + "_out.bin");
+
+    EPDF_BASE_DOCUMENT base =
+        EPDFBaidu_LoadBaseDocumentFromPath(base_pdf.c_str(), nullptr);
+    ASSERT_TRUE(base);
+    EPDFLayerOpenStatus open_status = EPDFLayerOpenStatus_kOpenFailed;
+    ScopedFPDFDocument layer(
+        EPDFLayer_OpenLayer(base, nullptr, nullptr, &open_status));
+    ASSERT_TRUE(layer);
+    ASSERT_TRUE(EPDFLayer_BeginTransaction(layer.get()));
+
+    ScopedFPDFWideString name = GetFPDFWideString(L"secret.bin");
+    FPDF_ATTACHMENT att = FPDFDoc_AddAttachment(layer.get(), name.get());
+    ASSERT_TRUE(att);
+    char src_sha[65] = {};
+    int st = -1;
+    ASSERT_TRUE(EPDFBaidu_AttachmentWriteFromPath(
+        layer.get(), att, src_path.c_str(), att_tmp.c_str(), src_sha,
+        sizeof(src_sha), &st));
+    ASSERT_TRUE(EPDFAttachment_SetSubtype(att, "application/x-secret"));
+    if (mode == 3) {
+      CPDF_Document* raw_doc = CPDFDocumentFromFPDFDocument(layer.get());
+      ASSERT_TRUE(raw_doc);
+      auto enc_dict = raw_doc->New<CPDF_Dictionary>();
+      enc_dict->SetNewFor<CPDF_Name>("Filter", "Standard");
+      enc_dict->SetNewFor<CPDF_Number>("V", 2);
+      enc_dict->SetNewFor<CPDF_Number>("R", 3);
+      enc_dict->SetNewFor<CPDF_Number>("Length", 128);
+      enc_dict->SetNewFor<CPDF_Number>("P", static_cast<int32_t>(0xFFFFF0C0u));
+      static constexpr std::array<uint8_t, 32> kPad = {
+          0x28, 0xbf, 0x4e, 0x5e, 0x4e, 0x75, 0x8a, 0x41, 0x64, 0x00, 0x4e,
+          0x56, 0xff, 0xfa, 0x01, 0x08, 0x2e, 0x2e, 0x00, 0xb6, 0xd0, 0x68,
+          0x3e, 0x80, 0x2f, 0x0c, 0xa9, 0xfe, 0x64, 0x53, 0x69, 0x7a};
+      std::array<uint8_t, 32> owner_padded = {};
+      memcpy(owner_padded.data(), "o123", 4);
+      memcpy(owner_padded.data() + 4, kPad.data(), 28);
+      std::array<uint8_t, 16> digest = {};
+      CryptMd5Generate(owner_padded, digest);
+      for (int r = 0; r < 50; ++r) {
+        CryptMd5Generate(digest, digest);
+      }
+      std::array<uint8_t, 32> owner_val = {};
+      memcpy(owner_val.data(), "u123", 4);
+      memcpy(owner_val.data() + 4, kPad.data(), 28);
+      std::array<uint8_t, 16> ktmp = {};
+      for (uint8_t iter = 0; iter <= 19; ++iter) {
+        for (size_t j = 0; j < 16; ++j) {
+          ktmp[j] = digest[j] ^ iter;
+        }
+        CryptArcFourCryptBlock(owner_val, ktmp);
+      }
+      enc_dict->SetNewFor<CPDF_String>("O", ByteString(ByteStringView(owner_val)));
+      RetainPtr<const CPDF_Array> existing_id = raw_doc->GetFileIdentifier();
+      RetainPtr<const CPDF_Array> effective_id = existing_id;
+      if (!effective_id || effective_id->IsEmpty()) {
+        auto id_arr = raw_doc->New<CPDF_Array>();
+        std::array<uint8_t, 16> fixed_id = {
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+        id_arr->AppendNew<CPDF_String>(fixed_id, CPDF_String::DataType::kIsHex);
+        id_arr->AppendNew<CPDF_String>(fixed_id, CPDF_String::DataType::kIsHex);
+        raw_doc->SetPresetFileIdentifier(id_arr);
+        effective_id = id_arr;
+      }
+      auto sec = pdfium::MakeRetain<CPDF_SecurityHandler>();
+      sec->OnCreate(enc_dict.Get(), effective_id.Get(), "u123");
+      CPDF_Document::PendingSecurity pending;
+      pending.mode = CPDF_Document::PendingSecurityMode::kEncrypt;
+      pending.encrypt_dict = std::move(enc_dict);
+      pending.security_handler = std::move(sec);
+      raw_doc->SetPendingSecurity(std::move(pending));
+    } else {
+      ASSERT_TRUE(EPDFBaidu_SetEncryptionEx(
+          layer.get(), "u123", "o123", EPDF_PERM_PRINT | EPDF_PERM_COPY, mode,
+          /*encrypt_metadata=*/1));
+    }
+    ASSERT_TRUE(EPDFLayer_CommitTransaction(layer.get()));
+    int save_status = 0;
+    ASSERT_TRUE(EPDFBaidu_SaveAsCopyToPathEx(layer.get(), enc_pdf.c_str(),
+                                             FPDF_NO_INCREMENTAL, &save_status));
+    layer.reset();
+    EPDF_ReleaseBaseDocument(base);
+
+    EPDF_BASE_DOCUMENT enc_base =
+        EPDFBaidu_LoadBaseDocumentFromPath(enc_pdf.c_str(), "u123");
+    ASSERT_TRUE(enc_base);
+    ScopedFPDFDocument enc_layer(
+        EPDFLayer_OpenLayer(enc_base, nullptr, "u123", &open_status));
+    ASSERT_TRUE(enc_layer);
+    ASSERT_TRUE(EPDF_IsEncrypted(enc_layer.get()));
+    EXPECT_EQ(1, FPDFDoc_GetAttachmentCount(enc_layer.get()));
+    FPDF_ATTACHMENT opened = FPDFDoc_GetAttachment(enc_layer.get(), 0);
+    ASSERT_TRUE(opened);
+
+    uint64_t sz = 0;
+    EXPECT_TRUE(EPDFBaidu_AttachmentGetSize64(opened, &sz));
+    EXPECT_EQ(256ULL * 1024ULL + 7ULL, sz);
+
+    // Random-offset ReadRawBlock check over lazy decrypted view.
+    CPDF_FileSpec spec(pdfium::WrapRetain(CPDFObjectFromFPDFAttachment(opened)));
+    RetainPtr<const CPDF_Stream> fstream = spec.GetFileStream();
+    ASSERT_TRUE(fstream);
+    EXPECT_TRUE(fstream->IsFileBased());
+    EXPECT_EQ(256ULL * 1024ULL + 7ULL, fstream->GetRawSize());
+    const std::string expected_bytes = ReadWholeFile(src_path);
+    std::array<uint8_t, 53> mid_slice = {};
+    ASSERT_TRUE(fstream->ReadRawBlock(mid_slice, 131073));
+    EXPECT_EQ(0, memcmp(mid_slice.data(), expected_bytes.data() + 131073,
+                        mid_slice.size()));
+
+    uint64_t out_sz = 0;
+    char ext_sha[65] = {};
+    ASSERT_TRUE(EPDFBaidu_AttachmentExtractToPath64(
+        opened, ext_path.c_str(), 0, &out_sz, ext_sha, sizeof(ext_sha), &st));
+    EXPECT_EQ(expected_bytes.size(), out_sz);
+    EXPECT_STREQ(src_sha, ext_sha);
+    EXPECT_EQ(expected_bytes, ReadWholeFile(ext_path));
+
+    char dig_sha[65] = {};
+    ASSERT_TRUE(EPDFBaidu_AttachmentDigestSha256(opened, 0, dig_sha,
+                                                 sizeof(dig_sha), &st));
+    EXPECT_STREQ(src_sha, dig_sha);
+
+    enc_layer.reset();
+    EPDF_ReleaseBaseDocument(enc_base);
+  }
+}
+
+TEST_F(EPDFBaiduLargeFileEmbedderTest,
+       SelfDeletingFileStreamAbortedTransactionCleanup) {
+  ScopedTempDir tmp;
+  ASSERT_TRUE(tmp.IsValid());
+
+  const std::string src_path = tmp.Child("abort_src.bin");
+  const std::string att_tmp = tmp.Child("abort_temp.tmp");
+  const std::string base_pdf = tmp.Child("abort_base.pdf");
+  {
+    FILE* fp = fopen(src_path.c_str(), "wb");
+    ASSERT_TRUE(fp);
+    std::vector<uint8_t> buf(128 * 1024, 0x5A);
+    ASSERT_EQ(buf.size(), fwrite(buf.data(), 1, buf.size(), fp));
+    fclose(fp);
+  }
+  {
+    ScopedFPDFDocument doc(FPDF_CreateNewDocument());
+    ASSERT_TRUE(doc);
+    ScopedFPDFPage page(FPDFPage_New(doc.get(), 0, 612, 792));
+    ASSERT_TRUE(page);
+    EXPECT_TRUE(FPDFPage_GenerateContent(page.get()));
+    page.reset();
+    int save_status = 0;
+    ASSERT_TRUE(EPDFBaidu_SaveAsCopyToPathEx(doc.get(), base_pdf.c_str(),
+                                             FPDF_NO_INCREMENTAL, &save_status));
+  }
+
+  EPDF_BASE_DOCUMENT base =
+      EPDFBaidu_LoadBaseDocumentFromPath(base_pdf.c_str(), nullptr);
+  ASSERT_TRUE(base);
+  EPDFLayerOpenStatus open_status = EPDFLayerOpenStatus_kOpenFailed;
+  ScopedFPDFDocument layer(
+      EPDFLayer_OpenLayer(base, nullptr, nullptr, &open_status));
+  ASSERT_TRUE(layer);
+  ASSERT_TRUE(EPDFLayer_BeginTransaction(layer.get()));
+
+  ScopedFPDFWideString name = GetFPDFWideString(L"abort.bin");
+  FPDF_ATTACHMENT att = FPDFDoc_AddAttachment(layer.get(), name.get());
+  ASSERT_TRUE(att);
+  int st = -1;
+  ASSERT_TRUE(EPDFBaidu_AttachmentWriteFromPath(
+      layer.get(), att, src_path.c_str(), att_tmp.c_str(), nullptr, 0, &st));
+  EXPECT_EQ(0, access(att_tmp.c_str(), F_OK));
+
+  ASSERT_TRUE(EPDFLayer_AbortTransaction(layer.get()));
+  EXPECT_NE(0, access(att_tmp.c_str(), F_OK));
+
+  layer.reset();
+  EPDF_ReleaseBaseDocument(base);
+}
+
+TEST_F(EPDFBaiduLargeFileEmbedderTest,
+       AttachmentExtractToOwnedBufferRejectsOverLimitWithoutOom) {
+  ScopedTempDir dir;
+  ASSERT_TRUE(dir.IsValid());
+  const std::string pdf_path = dir.Child("oversized_unfiltered_att.pdf");
+
+  const uint64_t kStreamPayloadLen = 2300ULL * 1024ULL * 1024ULL;  // ~2.25 GiB
+  std::string body_head = "%PDF-1.7\n";
+  uint64_t off1 = body_head.size();
+  body_head +=
+      "1 0 obj\n<< /Type /Catalog /Pages 2 0 R /Names << /EmbeddedFiles << "
+      "/Names [(huge.bin) 4 0 R] >> >> >>\nendobj\n";
+  uint64_t off2 = body_head.size();
+  body_head += "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n";
+  uint64_t off3 = body_head.size();
+  body_head +=
+      "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>\n"
+      "endobj\n";
+  uint64_t off4 = body_head.size();
+  body_head +=
+      "4 0 obj\n<< /Type /Filespec /F (huge.bin) /UF (huge.bin) /EF << /F 5 "
+      "0 R >> >>\nendobj\n";
+  uint64_t off5 = body_head.size();
+  {
+    std::ostringstream oss;
+    oss << "5 0 obj\n<< /Type /EmbeddedFile /Length " << kStreamPayloadLen
+        << " /Params << /Size " << kStreamPayloadLen << " >> >>\nstream\n";
+    body_head += oss.str();
+  }
+  const uint64_t stream_body_start = body_head.size();
+  const uint64_t stream_body_end = stream_body_start + kStreamPayloadLen;
+  const std::string stream_tail = "\nendstream\nendobj\n";
+
+  int fd = ::open(pdf_path.c_str(), O_CREAT | O_RDWR | O_TRUNC, 0644);
+  ASSERT_GE(fd, 0);
+  ASSERT_TRUE(WriteAllAt(fd, 0, body_head.data(), body_head.size()));
+  ASSERT_EQ(0, ::ftruncate(fd, static_cast<off_t>(stream_body_end)));
+
+  uint64_t xref_off = stream_body_end + stream_tail.size();
+  auto fmt_entry = [](uint64_t off) {
+    char buf[32];
+    snprintf(buf, sizeof(buf), "%010llu 00000 n \n",
+             static_cast<unsigned long long>(off));
+    return std::string(buf);
+  };
+  std::string trailer = stream_tail;
+  trailer += "xref\n0 6\n0000000000 65535 f \n";
+  trailer += fmt_entry(off1);
+  trailer += fmt_entry(off2);
+  trailer += fmt_entry(off3);
+  trailer += fmt_entry(off4);
+  trailer += fmt_entry(off5);
+  {
+    std::ostringstream oss;
+    oss << "trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n"
+        << xref_off << "\n%%EOF\n";
+    trailer += oss.str();
+  }
+  ASSERT_TRUE(WriteAllAt(fd, static_cast<off_t>(stream_body_end),
+                         trailer.data(), trailer.size()));
+  ASSERT_EQ(0, ::close(fd));
+
+  ScopedFPDFDocument doc(FPDF_LoadDocument(pdf_path.c_str(), nullptr));
+  ASSERT_TRUE(doc);
+  FPDF_ATTACHMENT att = FPDFDoc_GetAttachment(doc.get(), 0);
+  ASSERT_TRUE(att);
+
+  void* out_buf = nullptr;
+  uint32_t out_size = 0;
+  EPDFAttachmentExtractStatus status = EPDFAttachmentExtractStatus_kWriteFailed;
+  EXPECT_FALSE(EPDFAttachment_ExtractFileToOwnedBuffer(
+      att, 1024ULL * 1024ULL, &out_buf, &out_size, &status));
+  EXPECT_EQ(EPDFAttachmentExtractStatus_kSizeLimitExceeded, status);
+  EXPECT_EQ(nullptr, out_buf);
+  EXPECT_EQ(0u, out_size);
 }
 
 #endif  // defined(ARCH_CPU_64_BITS) && BUILDFLAG(IS_POSIX)

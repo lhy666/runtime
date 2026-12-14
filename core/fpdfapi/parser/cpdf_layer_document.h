@@ -151,6 +151,10 @@ class CPDF_LayerDocument final : public CPDF_Document {
   RetainPtr<CPDF_Object> ParseIndirectObject(uint32_t objnum) override;
   RetainPtr<CPDF_Object> GetMutableIndirectObject(uint32_t objnum) override;
   void DeleteIndirectObject(uint32_t objnum) override;
+  // EmbedPDF(baidu-large-attachment-64bit): peek stream header dictionaries
+  // without loading full stream payloads.
+  RetainPtr<const CPDF_Dictionary> PeekIndirectObjectDict(
+      uint32_t objnum) const override;
 
   // Object numbers chosen by the caller. A number can take a new object when
   // it was handed out (at or below the last object number), is above the

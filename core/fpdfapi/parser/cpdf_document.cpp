@@ -590,6 +590,23 @@ bool CPDF_Document::SharesBackingStorageWith(const CPDF_Stream* stream) const {
   return file && view && view->GetUnderlyingStream() == file->GetUnderlyingStream();
 }
 
+// EmbedPDF(baidu-large-attachment-64bit): peek an indirect dictionary (or
+// stream header dictionary) via parser header-only path when not yet resident.
+RetainPtr<const CPDF_Dictionary> CPDF_Document::PeekIndirectObjectDict(
+    uint32_t objnum) const {
+  if (const CPDF_Object* resident = GetIndirectObjectInternal(objnum)) {
+    return resident->GetDict();
+  }
+  if (CPDF_Parser* parser = GetParser()) {
+    RetainPtr<const CPDF_Dictionary> peeked;
+    if (parser->PeekIndirectObjectHeaderDict(objnum, &peeked) ==
+        CPDF_Parser::HeaderPeekStatus::kDictionary) {
+      return peeked;
+    }
+  }
+  return nullptr;
+}
+
 // EmbedPDF(layer-save): the object as loaded, to tell what changed since
 // load.
 RetainPtr<const CPDF_Object> CPDF_Document::GetLoadedTwin(

@@ -61,6 +61,11 @@ class ReadableSubStream final : public IFX_SeekableReadStream {
     if (!safe_end.IsValid() || safe_end.ValueOrDie() > part_size_) {
       return false;
     }
+    // EmbedPDF(baidu-large-attachment-64bit): CFX_FileAccessStream returns false
+    // for zero-byte reads; handle empty spans directly before delegating.
+    if (buffer.empty()) {
+      return true;
+    }
 
     return file_read_->ReadBlockAtOffset(buffer, part_offset_ + offset);
   }
@@ -876,20 +881,35 @@ RetainPtr<CPDF_Stream> CPDF_SyntaxParser::ReadStream(
 
   RetainPtr<CPDF_Stream> stream;
   if (substream) {
-    // It is unclear from CPDF_SyntaxParser's perspective what object
-    // `substream` is ultimately holding references to. To avoid unexpectedly
-    // changing object lifetimes by handing `substream` to `stream`, make a
-    // copy of the data here.
-    auto data = FixedSizeDataVector<uint8_t>::Uninit(substream->GetSize());
-    if (!substream->ReadBlockAtOffset(data.span(), 0)) {
-      return nullptr;
-    }
-    auto data_as_stream =
-        pdfium::MakeRetain<CFX_ReadOnlyFixedSizeDataVectorStream>(
-            std::move(data));
+    // EmbedPDF(baidu-large-attachment-64bit): keep self-contained streams
+    // larger than 64 KiB backed by the file range instead of copying into RAM.
+    // Retain GetFileAccess() rather than GetValidator() because the validator
+    // holds UnownedPtrs that must not outlive the parser.
+    if (substream->GetSize() > CPDF_Stream::kLazyFileStreamThreshold &&
+        GetValidator()->IsSelfContained() &&
+        GetValidator()->IsWholeFileAvailable() &&
+        GetValidator()->GetFileAccess()) {
+      auto direct_substream = pdfium::MakeRetain<ReadableSubStream>(
+          GetValidator()->GetFileAccess(), header_offset_ + streamStartPos,
+          substream->GetSize());
+      stream = pdfium::MakeRetain<CPDF_Stream>(std::move(direct_substream),
+                                               std::move(dict));
+    } else {
+      // It is unclear from CPDF_SyntaxParser's perspective what object
+      // `substream` is ultimately holding references to. To avoid unexpectedly
+      // changing object lifetimes by handing `substream` to `stream`, make a
+      // copy of the data here.
+      auto data = FixedSizeDataVector<uint8_t>::Uninit(substream->GetSize());
+      if (!substream->ReadBlockAtOffset(data.span(), 0)) {
+        return nullptr;
+      }
+      auto data_as_stream =
+          pdfium::MakeRetain<CFX_ReadOnlyFixedSizeDataVectorStream>(
+              std::move(data));
 
-    stream = pdfium::MakeRetain<CPDF_Stream>(std::move(data_as_stream),
-                                             std::move(dict));
+      stream = pdfium::MakeRetain<CPDF_Stream>(std::move(data_as_stream),
+                                               std::move(dict));
+    }
   } else {
     DCHECK(!len);
     stream = pdfium::MakeRetain<CPDF_Stream>(std::move(dict));

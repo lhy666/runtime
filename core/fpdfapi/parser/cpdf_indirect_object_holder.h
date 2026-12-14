@@ -19,6 +19,7 @@
 #include "core/fxcrt/weak_ptr.h"
 
 // EmbedPDF(layer-door): see SharesBackingStorageWith().
+class CPDF_Dictionary;
 class CPDF_Stream;
 
 class CPDF_IndirectObjectHolder {
@@ -33,6 +34,10 @@ class CPDF_IndirectObjectHolder {
   // overlay and writes through its door.
   virtual RetainPtr<CPDF_Object> GetOrParseIndirectObject(uint32_t objnum);
   virtual RetainPtr<const CPDF_Object> GetIndirectObject(uint32_t objnum) const;
+  // EmbedPDF(baidu-large-attachment-64bit): inspect an indirect object's
+  // dictionary (including a stream header dict) without loading stream payloads.
+  virtual RetainPtr<const CPDF_Dictionary> PeekIndirectObjectDict(
+      uint32_t objnum) const;
   virtual RetainPtr<CPDF_Object> GetMutableIndirectObject(uint32_t objnum);
   virtual void DeleteIndirectObject(uint32_t objnum);
 

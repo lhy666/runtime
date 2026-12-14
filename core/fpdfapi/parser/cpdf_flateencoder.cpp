@@ -6,6 +6,7 @@
 
 #include "core/fpdfapi/parser/cpdf_flateencoder.h"
 
+#include <limits>
 #include <variant>
 
 #include "constants/stream_dict_common.h"
@@ -56,8 +57,15 @@ CPDF_FlateEncoder::CPDF_FlateEncoder(RetainPtr<const CPDF_Stream> pStream,
   data_ = FlateModule::Encode(acc_->GetSpan());
   CHECK(!GetSpan().empty());
   cloned_dict_ = ToDictionary(pStream->GetDict()->Clone());
-  cloned_dict_->SetNewFor<CPDF_Number>(
-      "Length", pdfium::checked_cast<int>(GetSpan().size()));
+  // EmbedPDF(baidu-large-attachment-64bit): avoid signed 32-bit overflow in
+  // /Length when compressed stream exceeds INT_MAX.
+  const int64_t encoded_len = pdfium::checked_cast<int64_t>(GetSpan().size());
+  if (encoded_len <= std::numeric_limits<int>::max()) {
+    cloned_dict_->SetNewFor<CPDF_Number>("Length",
+                                         static_cast<int>(encoded_len));
+  } else {
+    cloned_dict_->SetFor("Length", CPDF_Number::FromInt64(encoded_len));
+  }
   cloned_dict_->SetNewFor<CPDF_Name>("Filter", "FlateDecode");
   cloned_dict_->RemoveFor(pdfium::stream::kDecodeParms);
   DCHECK(!dict_);
@@ -66,7 +74,11 @@ CPDF_FlateEncoder::CPDF_FlateEncoder(RetainPtr<const CPDF_Stream> pStream,
 CPDF_FlateEncoder::~CPDF_FlateEncoder() = default;
 
 void CPDF_FlateEncoder::UpdateLength(size_t size) {
-  if (static_cast<size_t>(GetDict()->GetIntegerFor("Length")) == size) {
+  // EmbedPDF(baidu-large-attachment-64bit): compare and update 64-bit /Length
+  // instead of truncating via static_cast<int>(size) (negative /Length > 2G).
+  const int64_t new_len = pdfium::checked_cast<int64_t>(size);
+  if (GetDict()->KeyExist("Length") &&
+      GetDict()->GetInteger64For("Length") == new_len) {
     return;
   }
 
@@ -76,7 +88,11 @@ void CPDF_FlateEncoder::UpdateLength(size_t size) {
   }
   DCHECK(cloned_dict_);
   DCHECK(!dict_);
-  cloned_dict_->SetNewFor<CPDF_Number>("Length", static_cast<int>(size));
+  if (new_len <= std::numeric_limits<int>::max()) {
+    cloned_dict_->SetNewFor<CPDF_Number>("Length", static_cast<int>(new_len));
+  } else {
+    cloned_dict_->SetFor("Length", CPDF_Number::FromInt64(new_len));
+  }
 }
 
 // EmbedPDF(save-generations): writers carry the write context.

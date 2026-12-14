@@ -248,11 +248,14 @@ int CheckEmbedPDFCApi(void) {
   CHK(EPDFBaidu_AttachmentAbortWrite);
   CHK(EPDFBaidu_AttachmentBeginWrite);
   CHK(EPDFBaidu_AttachmentCloseReader);
+  CHK(EPDFBaidu_AttachmentDigestSha256);
+  CHK(EPDFBaidu_AttachmentExtractToPath64);
   CHK(EPDFBaidu_AttachmentFinishWrite);
   CHK(EPDFBaidu_AttachmentGetSize64);
   CHK(EPDFBaidu_AttachmentOpenReader);
   CHK(EPDFBaidu_AttachmentReadChunk);
   CHK(EPDFBaidu_AttachmentWriteChunk);
+  CHK(EPDFBaidu_AttachmentWriteFromPath);
 
   // epdf_baidu_decorations.h
   CHK(EPDFBaidu_OCGEnsure);

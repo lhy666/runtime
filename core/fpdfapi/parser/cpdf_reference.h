@@ -42,6 +42,9 @@ class CPDF_Reference final : public CPDF_Object {
 
   uint32_t GetRefObjNum() const { return ref_obj_num_; }
   bool HasIndirectObjectHolder() const { return !!obj_list_; }
+  // EmbedPDF(baidu-large-attachment-64bit): peek target dictionary without
+  // reading stream payloads when the target is an indirect stream.
+  RetainPtr<const CPDF_Dictionary> PeekTargetDict() const;
   void SetRef(CPDF_IndirectObjectHolder* doc, uint32_t objnum);
 
  private:

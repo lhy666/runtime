@@ -1207,8 +1207,11 @@ bool CPDF_Creator::InitID() {
   id_array_ = document_->New<CPDF_Array>();
   // EmbedPDF(annot-appearance): a created document can carry a preset
   // identifier, so a canonical stamp drawing is the same bytes every time.
+  // EmbedPDF(baidu-large-attachment-64bit): honor preset /ID when base parser
+  // had none (e.g. R=4 encryption configured on a loaded PDF without /ID).
   RetainPtr<const CPDF_Array> pOldIDArray =
-      parser_ ? parser_->GetIDArray() : document_->GetFileIdentifier();
+      (parser_ && parser_->GetIDArray()) ? parser_->GetIDArray()
+                                         : document_->GetFileIdentifier();
   RetainPtr<const CPDF_Object> pID1 =
       pOldIDArray ? pOldIDArray->GetObjectAt(0) : nullptr;
   if (pID1) {
@@ -1221,7 +1224,7 @@ bool CPDF_Creator::InitID() {
     RetainPtr<const CPDF_Object> pID2 = pOldIDArray->GetObjectAt(1);
     // EmbedPDF(annot-appearance): a preset identifier (a canonical stamp
     // drawing's) is written as given, both halves.
-    if (!parser_ && pID2) {
+    if ((!parser_ || !parser_->GetIDArray()) && pID2) {
       id_array_->Append(pID2->Clone());
       return true;
     }

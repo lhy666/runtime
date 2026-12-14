@@ -29,6 +29,10 @@ class CPDF_FileSpec {
   WideString GetFileName() const;
   RetainPtr<const CPDF_Stream> GetFileStream() const;
   RetainPtr<const CPDF_Dictionary> GetParamsDict() const;
+  // EmbedPDF(baidu-large-attachment-64bit): peek embedded file stream header
+  // and /Params dictionaries without loading stream payloads.
+  RetainPtr<const CPDF_Dictionary> PeekFileStreamDict() const;
+  RetainPtr<const CPDF_Dictionary> PeekParamsDict() const;
   RetainPtr<CPDF_Dictionary> GetMutableParamsDict();
   RetainPtr<const CPDF_Dictionary> GetFileSpecDict() const;
   RetainPtr<CPDF_Dictionary> GetMutableFileSpecDict();

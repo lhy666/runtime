@@ -31,4 +31,15 @@ std::optional<DataVector<uint8_t>> CPDF_Encryptor::Encrypt(
   return handler_->EncryptContent(obj_num_, generation_, src_data);
 }
 
+// EmbedPDF(baidu-large-attachment-64bit): exact encrypted length and chunked
+// encryption onto archive for file-backed streams.
+uint64_t CPDF_Encryptor::EncryptedSize(uint64_t plain_size) const {
+  return handler_->EncryptedSize(plain_size);
+}
+
+bool CPDF_Encryptor::EncryptStreamToArchive(const CPDF_Stream* src,
+                                            IFX_ArchiveStream* archive) const {
+  return handler_->EncryptStreamToArchive(obj_num_, generation_, src, archive);
+}
+
 CPDF_Encryptor::~CPDF_Encryptor() = default;
