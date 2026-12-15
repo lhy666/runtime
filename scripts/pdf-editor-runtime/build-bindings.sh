@@ -11,6 +11,7 @@ fi
 
 VIEWER_ABS="$(cd "$VIEWER_DIR" && pwd)"
 TARBALL_ABS="$(cd "$(dirname "$TARBALL")" && pwd)/$(basename "$TARBALL")"
+REPO_ABS="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 RUNTIME_PKG="$VIEWER_ABS/packages/engine/runtime"
 
 if [[ ! -f "$TARBALL_ABS" ]]; then
@@ -71,6 +72,25 @@ exec "$CLANG_BIN" \\
   "\$@"
 EOF
 chmod +x "$CLANG_WRAP_DIR/clang"
+
+PATH="$CLANG_WRAP_DIR:$PATH" \
+  bash -c '
+    viewer_abs="$1"
+    repo_abs="$2"
+    patch_dir="$repo_abs/scripts/pdf-editor-runtime/patches"
+    if [[ -d "$patch_dir" ]]; then
+      shopt -s nullglob
+      for patch_file in "$patch_dir"/*.patch; do
+        if git -C "$viewer_abs" apply --reverse --check "$patch_file" >/dev/null 2>&1; then
+          echo "Viewer patch already applied: $patch_file"
+        else
+          echo "Applying viewer patch: $patch_file"
+          git -C "$viewer_abs" apply "$patch_file"
+        fi
+      done
+      shopt -u nullglob
+    fi
+  ' _ "$VIEWER_ABS" "$REPO_ABS"
 
 PATH="$CLANG_WRAP_DIR:$PATH" \
   node "$RUNTIME_PKG/build/generate-functions.mjs" wasm32

@@ -1,0 +1,152 @@
+diff --git a/packages/engine/runtime/build/generate-functions.mjs b/packages/engine/runtime/build/generate-functions.mjs
+index c5b9b16..db535c3 100755
+--- a/packages/engine/runtime/build/generate-functions.mjs
++++ b/packages/engine/runtime/build/generate-functions.mjs
+@@ -40,11 +40,20 @@ function abi(kind, cwrap) {
+  * (enums, BOOL, DWORD, ...) from real handle pointers, both of which share
+  * the `FPDF_` prefix and would otherwise be misclassified by name alone.
+  */
++const preservedStdTypedefs = new Set([
++  'size_t',
++  'ptrdiff_t',
++  'ssize_t',
++  'intptr_t',
++  'uintptr_t',
++  'int64_t',
++  'uint64_t',
++]);
+ const typedefCanonical = new Map();
+ 
+ function recordTypedefs(node) {
+   if (!node || typeof node !== 'object') return;
+-  if (node.kind === 'TypedefDecl' && node.name) {
++  if (node.kind === 'TypedefDecl' && node.name && !preservedStdTypedefs.has(node.name)) {
+     const qual = node.type?.qualType ?? '';
+     if (qual) typedefCanonical.set(node.name, qual);
+   }
+@@ -123,7 +132,7 @@ function classifyType(ctype, isReturn = false) {
+   if (/\b(int64_t|uint64_t|long long)\b/.test(clean)) {
+     return { ts: 'bigint', wasm: abi('i64', 'bigint'), native: abi('i64', 'bigint') };
+   }
+-  if (/\b(size_t|ptrdiff_t)\b/.test(clean)) {
++  if (/\b(size_t|ptrdiff_t|ssize_t|intptr_t|uintptr_t)\b/.test(clean)) {
+     return { ts: 'number', wasm: abi('i32', 'number'), native: abi('i64', 'number') };
+   }
+ 
+diff --git a/packages/engine/runtime/build/generate-napi-binding.mjs b/packages/engine/runtime/build/generate-napi-binding.mjs
+index f8f1d33..4dc7a24 100755
+--- a/packages/engine/runtime/build/generate-napi-binding.mjs
++++ b/packages/engine/runtime/build/generate-napi-binding.mjs
+@@ -22,14 +22,37 @@ const { functions } = JSON.parse(readFileSync(functionsPath, 'utf8'));
+ /** Pull the native-side ABI kind for a slot. */
+ const nativeKind = (meta) => meta.native.kind;
+ 
++const cleanCtype = (meta) =>
++  String(meta?.cType ?? '')
++    .replace(/\bconst\b/g, '')
++    .replace(/\s+/g, ' ')
++    .trim();
++
++const isUnsignedLong = (meta) => {
++  const raw = cleanCtype(meta);
++  return !raw.includes('*') && !/\blong\s+long\b/.test(raw) && /\b(unsigned\s+long|FPDF_DWORD)\b/.test(raw);
++};
++
++const isSignedLong = (meta) => {
++  const raw = cleanCtype(meta);
++  return !raw.includes('*') && !/\blong\s+long\b/.test(raw) && !/\bunsigned\b/.test(raw) && /\blong\b/.test(raw);
++};
++
++const isCppBool = (meta) => {
++  const raw = cleanCtype(meta);
++  return !raw || /\b(bool|_Bool)\b/.test(raw);
++};
++
+ function cppType(meta) {
+   const k = nativeKind(meta);
+-  if (k === 'bool') return 'bool';
++  if (k === 'bool') return isCppBool(meta) ? 'bool' : 'int';
+   if (k === 'f32') return 'float';
+   if (k === 'f64') return 'double';
+   if (k === 'i64') return 'int64_t';
+   if (k === 'void') return 'void';
+   if (k === 'pointer' || k === 'cstring' || k === 'utf16ptr') return 'void*';
++  if (isUnsignedLong(meta)) return 'unsigned long';
++  if (isSignedLong(meta)) return 'long';
+   return 'int32_t';
+ }
+ 
+@@ -68,7 +91,10 @@ function readArg(param, index) {
+ function callArg(param, index) {
+   const name = `arg${index}`;
+   const k = nativeKind(param);
++  if (k === 'bool' && cppType(param) === 'int') return `(${name} ? 1 : 0)`;
+   if (k === 'f32') return `static_cast<float>(${name})`;
++  if (isUnsignedLong(param)) return `static_cast<unsigned long>(static_cast<uint32_t>(${name}))`;
++  if (isSignedLong(param)) return `static_cast<long>(${name})`;
+   return name;
+ }
+ 
+@@ -76,7 +102,7 @@ function returnValue(result) {
+   const k = nativeKind(result);
+   if (k === 'void') return '  return nullptr;';
+   if (k === 'bool') {
+-    return '  napi_value out;\n  napi_get_boolean(env, static_cast<bool>(result), &out);\n  return out;';
++    return '  napi_value out;\n  napi_get_boolean(env, result != 0, &out);\n  return out;';
+   }
+   if (k === 'f32' || k === 'f64') {
+     return '  napi_value out;\n  napi_create_double(env, static_cast<double>(result), &out);\n  return out;';
+@@ -217,8 +243,7 @@ const fileAccessHelpers =
+   `  napi_get_value_string_utf8(env, argv[0], path_buf.data(), path_buf.size(), &path_len);\n` +
+   `  std::string path(path_buf.data(), path_len);\n` +
+   `  auto* owner = new RuntimeFileAccess();\n` +
+-  `  owner->file.open(path, std::ios::binary | std::ios::in);\n` +
+-  `  if (!owner->file.is_open()) {\n` +
++  `  if (!EpdfOpenFileStream(&owner->file, path, std::ios::binary | std::ios::in)) {\n` +
+   `    delete owner;\n` +
+   `    napi_throw_error(env, nullptr, "Failed to open file for FPDF_FILEACCESS");\n` +
+   `    return nullptr;\n` +
+@@ -262,8 +287,7 @@ const fileAccessHelpers =
+   `  napi_get_value_string_utf8(env, argv[0], path_buf.data(), path_buf.size(), &path_len);\n` +
+   `  std::string path(path_buf.data(), path_len);\n` +
+   `  auto* owner = new RuntimeFileWrite();\n` +
+-  `  owner->file.open(path, std::ios::binary | std::ios::out | std::ios::trunc);\n` +
+-  `  if (!owner->file.is_open()) {\n` +
++  `  if (!EpdfOpenFileStream(&owner->file, path, std::ios::binary | std::ios::out | std::ios::trunc)) {\n` +
+   `    delete owner;\n` +
+   `    napi_throw_error(env, nullptr, "Failed to open file for FPDF_FILEWRITE");\n` +
+   `    return nullptr;\n` +
+@@ -294,8 +318,32 @@ const fileAccessHelpers =
+ writeFileSync(
+   outPath,
+   `/* AUTO-GENERATED - DO NOT EDIT BY HAND. */\n` +
+-    `#include <node_api.h>\n#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n#include <fstream>\n#include <limits>\n#include <mutex>\n#include <string>\n#include <vector>\n\n` +
++    `#include <node_api.h>\n#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n#include <fstream>\n#include <limits>\n#include <mutex>\n#include <string>\n#include <vector>\n#ifdef _WIN32\n#ifndef WIN32_LEAN_AND_MEAN\n#define WIN32_LEAN_AND_MEAN\n#endif\n#ifndef NOMINMAX\n#define NOMINMAX\n#endif\n#include <windows.h>\n#endif\n\n` +
+     `static inline napi_status EpdfGetBigIntInt64(napi_env env, napi_value value, int64_t* result) {\n  // EmbedPDF: per-call lossless sink. The addon is called concurrently by\n  // multiple Node worker threads, so the old shared \`static bool\` global was a\n  // data race; a local is simpler and correct (the lossless flag is unused).\n  bool lossless = false;\n  return napi_get_value_bigint_int64(env, value, result, &lossless);\n}\n\n` +
++    `#ifdef _WIN32\n` +
++    `static bool EpdfUtf8ToWidePath(const std::string& utf8_path, std::wstring* out) {\n` +
++    `  if (!out || utf8_path.empty()) return false;\n` +
++    `  const int needed = ::MultiByteToWideChar(\n` +
++    `      CP_UTF8, MB_ERR_INVALID_CHARS, utf8_path.data(), static_cast<int>(utf8_path.size()), nullptr, 0);\n` +
++    `  if (needed <= 0) return false;\n` +
++    `  out->assign(static_cast<size_t>(needed), L'\\0');\n` +
++    `  return ::MultiByteToWideChar(\n` +
++    `      CP_UTF8, MB_ERR_INVALID_CHARS, utf8_path.data(), static_cast<int>(utf8_path.size()),\n` +
++    `      out->data(), needed) > 0;\n` +
++    `}\n` +
++    `#endif\n\n` +
++    `template <typename StreamT>\n` +
++    `static bool EpdfOpenFileStream(StreamT* stream, const std::string& utf8_path, std::ios_base::openmode mode) {\n` +
++    `  if (!stream || utf8_path.empty()) return false;\n` +
++    `#ifdef _WIN32\n` +
++    `  std::wstring wide_path;\n` +
++    `  if (!EpdfUtf8ToWidePath(utf8_path, &wide_path)) return false;\n` +
++    `  stream->open(wide_path.c_str(), mode);\n` +
++    `#else\n` +
++    `  stream->open(utf8_path, mode);\n` +
++    `#endif\n` +
++    `  return stream->is_open();\n` +
++    `}\n\n` +
+     fileAccessHelpers +
+     `${declarations}\n\n` +
+     `static napi_value Alloc(napi_env env, napi_callback_info info) {\n  size_t argc = 1;\n  napi_value argv[1];\n  napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);\n  int64_t size = 0;\n  napi_get_value_int64(env, argv[0], &size);\n  void* ptr = malloc(static_cast<size_t>(size));\n  napi_value out;\n  napi_create_bigint_int64(env, reinterpret_cast<int64_t>(ptr), &out);\n  return out;\n}\n\n` +

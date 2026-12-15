@@ -11,11 +11,108 @@ fi
 
 LIB_ABS="$(cd "$NPM_LIB_DIR" && pwd)"
 NODE_ADDON="$LIB_ABS/pdf-runtime.node"
+REPO_ABS="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+TTF_FILE="$REPO_ABS/testing/resources/fonts/last_resort.ttf"
 
 if [[ ! -s "$NODE_ADDON" ]]; then
   echo "Missing pdf-runtime.node at $NODE_ADDON" >&2
   exit 1
 fi
+if [[ ! -s "$TTF_FILE" ]]; then
+  echo "Missing last_resort.ttf fixture at $TTF_FILE" >&2
+  exit 1
+fi
+
+run_runtime_probe() {
+  local runner_exe="$1"
+  local addon_path="$2"
+  local ttf_path="$3"
+  local label="$4"
+  "$runner_exe" -e '
+    const assert = require("node:assert/strict");
+    const fs = require("node:fs");
+    const os = require("node:os");
+    const path = require("node:path");
+    const { Worker } = require("node:worker_threads");
+
+    const [addonPath, ttfPath, label] = process.argv.slice(1);
+    const mod = require(addonPath);
+    const keys = Object.keys(mod || {});
+    assert.ok(keys.length >= 50 && typeof mod.FPDF_InitLibraryWithConfig === "function",
+      "Unexpected pdf-runtime.node exports: " + keys.length);
+
+    mod.EPDF_InitThread();
+    const ttfBytes = fs.readFileSync(ttfPath);
+    const ttfPtr = mod.alloc(ttfBytes.byteLength);
+    try {
+      mod.writeBytes(ttfPtr, ttfBytes.buffer.slice(ttfBytes.byteOffset, ttfBytes.byteOffset + ttfBytes.byteLength));
+      const fontId = mod.EPDFFont_RegisterMemFont64("", 0, -1, ttfPtr, ttfBytes.byteLength);
+      assert.ok(fontId > 0, "EPDFFont_RegisterMemFont64 failed: " + fontId);
+      assert.equal(mod.EPDFFont_SetLastResortFont(fontId), true, "EPDFFont_SetLastResortFont failed");
+    } finally {
+      mod.free(ttfPtr);
+    }
+
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "epdf-probe-"));
+    try {
+      const cnDir = path.join(tmpRoot, "\u4e2d\u6587\u76ee\u5f55_\u6d4b\u8bd5");
+      fs.mkdirSync(cnDir, { recursive: true });
+      const cnFile = path.join(cnDir, "\u8bfb\u5199\u6d4b\u8bd5.pdf");
+      const wh = mod.createPathFileWrite(cnFile);
+      assert.ok(typeof wh === "bigint" && wh !== 0n, "createPathFileWrite invalid handle");
+      mod.destroyFileWrite(wh);
+      assert.equal(fs.existsSync(cnFile), true, "UTF-8 Chinese path file missing after createPathFileWrite");
+      fs.writeFileSync(cnFile, "%PDF-1.4\n%%EOF\n");
+      const rh = mod.createPathFileAccess(cnFile);
+      assert.ok(typeof rh === "bigint" && rh !== 0n, "createPathFileAccess invalid handle");
+      mod.destroyFileAccess(rh);
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+
+    const workerScript = `
+      const assert = require("node:assert/strict");
+      const fs = require("node:fs");
+      const { workerData, parentPort } = require("node:worker_threads");
+      const wmod = require(workerData.addonPath);
+      wmod.EPDF_InitThread();
+      const bytes = fs.readFileSync(workerData.ttfPath);
+      const ptr = wmod.alloc(bytes.byteLength);
+      try {
+        wmod.writeBytes(ptr, bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
+        const id = wmod.EPDFFont_RegisterMemFont64("", 0, -1, ptr, bytes.byteLength);
+        assert.ok(id > 0);
+        assert.equal(wmod.EPDFFont_SetLastResortFont(id), true);
+      } finally {
+        wmod.free(ptr);
+        wmod.EPDF_ShutdownThread();
+      }
+      parentPort.postMessage("ok");
+    `;
+
+    new Promise((resolve, reject) => {
+      const worker = new Worker(workerScript, {
+        eval: true,
+        workerData: { addonPath, ttfPath },
+      });
+      worker.once("message", (msg) => {
+        if (msg === "ok") resolve();
+        else reject(new Error("Unexpected worker message: " + String(msg)));
+      });
+      worker.once("error", reject);
+      worker.once("exit", (code) => {
+        if (code !== 0) reject(new Error("Worker exited with code " + code));
+      });
+    }).then(() => {
+      mod.EPDF_ShutdownThread();
+      console.log(label + " addon runtime probe verified:", keys.length, "exports");
+    }).catch((err) => {
+      mod.EPDF_ShutdownThread();
+      console.error(err);
+      process.exit(1);
+    });
+  ' "$addon_path" "$ttf_path" "$label"
+}
 
 case "$TARGET" in
   darwin-arm64|darwin-x64)
@@ -57,14 +154,7 @@ case "$TARGET" in
 
     HOST_ARCH="$(uname -m)"
     if [[ ( "$TARGET" == "darwin-arm64" && "$HOST_ARCH" == "arm64" ) || ( "$TARGET" == "darwin-x64" && "$HOST_ARCH" == "x86_64" ) ]]; then
-      node -e "
-        const mod = require(process.argv[1]);
-        const keys = Object.keys(mod || {});
-        if (keys.length < 50 || typeof mod.FPDF_InitLibraryWithConfig !== 'function') {
-          throw new Error('Unexpected pdf-runtime.node exports: ' + keys.length);
-        }
-        console.log('${TARGET} addon load verified:', keys.length, 'exports');
-      " "$NODE_ADDON"
+      run_runtime_probe node "$NODE_ADDON" "$TTF_FILE" "$TARGET"
     else
       echo "Skipping host dlopen check for ${TARGET} on ${HOST_ARCH} runner"
     fi
@@ -90,9 +180,11 @@ case "$TARGET" in
     if command -v cygpath >/dev/null 2>&1; then
       DUMPBIN_UNIX="$(cygpath -u "$DUMPBIN")"
       WIN_NODE_ADDON="$(cygpath -m "$NODE_ADDON")"
+      WIN_TTF_FILE="$(cygpath -m "$TTF_FILE")"
     else
       DUMPBIN_UNIX="$DUMPBIN"
       WIN_NODE_ADDON="$NODE_ADDON"
+      WIN_TTF_FILE="$TTF_FILE"
     fi
 
     TMP_PROBE="$(mktemp -d)"
@@ -120,14 +212,7 @@ case "$TARGET" in
 
     NODE_EXE="$(command -v node)"
     cp "$NODE_EXE" "$TMP_PROBE/electron-probe.exe"
-    PATH="$LIB_ABS:$PATH" "$TMP_PROBE/electron-probe.exe" -e "
-      const mod = require(process.argv[1]);
-      const keys = Object.keys(mod || {});
-      if (keys.length < 50 || typeof mod.FPDF_InitLibraryWithConfig !== 'function') {
-        throw new Error('Unexpected pdf-runtime.node exports: ' + keys.length);
-      }
-      console.log('win32-x64 electron-probe.exe addon load verified:', keys.length, 'exports');
-    " "$WIN_NODE_ADDON"
+    PATH="$LIB_ABS:$PATH" run_runtime_probe "$TMP_PROBE/electron-probe.exe" "$WIN_NODE_ADDON" "$WIN_TTF_FILE" "win32-x64 electron-probe.exe"
     ;;
 
   *)

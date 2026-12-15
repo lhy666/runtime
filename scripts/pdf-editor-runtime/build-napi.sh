@@ -77,17 +77,21 @@ node -e "
 PDF_RUNTIME_BUILD_FILE="$BUILD_JSON" \
   bash "$RUNTIME_PKG/scripts/fetch-libpdfium.sh" "$TARGET"
 
-node "$RUNTIME_PKG/build/generate-napi-binding.mjs" "$TARGET"
-
 PATCH_DIR="$REPO_ABS/scripts/pdf-editor-runtime/patches"
 if [[ -d "$PATCH_DIR" ]]; then
   shopt -s nullglob
   for patch_file in "$PATCH_DIR"/*.patch; do
-    echo "Applying viewer patch: $patch_file"
-    git -C "$VIEWER_ABS" apply "$patch_file"
+    if git -C "$VIEWER_ABS" apply --reverse --check "$patch_file" >/dev/null 2>&1; then
+      echo "Viewer patch already applied: $patch_file"
+    else
+      echo "Applying viewer patch: $patch_file"
+      git -C "$VIEWER_ABS" apply "$patch_file"
+    fi
   done
   shopt -u nullglob
 fi
+
+node "$RUNTIME_PKG/build/generate-napi-binding.mjs" "$TARGET"
 
 LIB_DIR="$RUNTIME_PKG/build/libpdfium/$TARGET"
 CMAKE_LIB_DIR="$(to_cmake_path "$LIB_DIR/lib")"
