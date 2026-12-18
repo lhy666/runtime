@@ -77,8 +77,9 @@ EPDFBaidu_AttachmentGetSize64(FPDF_ATTACHMENT attachment, uint64_t* out_size);
 // Stream a local file directly into |attachment| inside |document| using O(1)
 // memory: reads |src_utf8_path| in 1 MiB chunks, computes MD5 & SHA-256 in one
 // pass, samples the first 256 KiB to choose FlateDecode vs uncompressed
-// passthrough, writes into |temp_utf8_path|, and attaches a self-deleting
-// file-backed stream whose destructor unlinks |temp_utf8_path|.
+// passthrough, and attaches a self-deleting stream at |temp_utf8_path|.
+// EmbedPDF(baidu-large-attachment-64bit): on macOS a passthrough stream may
+// use a copy-on-write clone, in which case the digests cover the clone.
 FPDF_EXPORT FPDF_BOOL FPDF_CALLCONV
 EPDFBaidu_AttachmentWriteFromPath(FPDF_DOCUMENT document,
                                   FPDF_ATTACHMENT attachment,

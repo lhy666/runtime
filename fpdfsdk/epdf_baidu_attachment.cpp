@@ -49,6 +49,18 @@
 #include <unistd.h>
 #endif
 
+// EmbedPDF(baidu-large-attachment-64bit): use the desktop digest providers.
+#if BUILDFLAG(IS_MAC)
+#include <CommonCrypto/CommonDigest.h>
+#include <fcntl.h>
+#include <sys/clonefile.h>
+#include <sys/stat.h>
+#elif BUILDFLAG(IS_WIN)
+#include <windows.h>
+
+#include <bcrypt.h>
+#endif
+
 namespace {
 
 enum class StreamReadMode {
@@ -92,6 +104,78 @@ constexpr size_t kAdaptiveSampleBytes = 256 * 1024;
 constexpr size_t kPathIngestChunkBytes = 1024 * 1024;
 constexpr size_t kPathExtractChunkBytes = 256 * 1024;
 
+// EmbedPDF(baidu-large-attachment-64bit): use the same streaming digest for
+// ingest, extraction and the history guard. Only fixed-size chunks enter here.
+class AttachmentSha256 {
+ public:
+  AttachmentSha256() {
+#if BUILDFLAG(IS_MAC)
+    CC_SHA256_Init(&context_);
+#elif BUILDFLAG(IS_WIN)
+    if (!BCRYPT_SUCCESS(BCryptCreateHash(BCRYPT_SHA256_ALG_HANDLE, &hash_,
+                                         nullptr, 0, nullptr, 0, 0))) {
+      hash_ = nullptr;
+      CryptSha256Start(&context_);
+    }
+#else
+    CryptSha256Start(&context_);
+#endif
+  }
+
+  AttachmentSha256(const AttachmentSha256&) = delete;
+  AttachmentSha256& operator=(const AttachmentSha256&) = delete;
+
+  ~AttachmentSha256() {
+#if BUILDFLAG(IS_WIN)
+    if (hash_) {
+      BCryptDestroyHash(hash_);
+    }
+#endif
+  }
+
+  bool Update(pdfium::span<const uint8_t> bytes) {
+#if BUILDFLAG(IS_MAC)
+    return CC_SHA256_Update(&context_, bytes.data(),
+                            pdfium::checked_cast<CC_LONG>(bytes.size())) == 1;
+#else
+#if BUILDFLAG(IS_WIN)
+    if (hash_) {
+      return BCRYPT_SUCCESS(BCryptHashData(
+          hash_, const_cast<PUCHAR>(bytes.data()),
+          pdfium::checked_cast<ULONG>(bytes.size()), 0));
+    }
+#endif
+    CryptSha256Update(&context_, bytes);
+    return true;
+#endif
+  }
+
+  bool Finish(std::array<uint8_t, 32>& digest) {
+#if BUILDFLAG(IS_MAC)
+    return CC_SHA256_Final(digest.data(), &context_) == 1;
+#else
+#if BUILDFLAG(IS_WIN)
+    if (hash_) {
+      return BCRYPT_SUCCESS(BCryptFinishHash(
+          hash_, digest.data(), pdfium::checked_cast<ULONG>(digest.size()), 0));
+    }
+#endif
+    CryptSha256Finish(&context_, digest);
+    return true;
+#endif
+  }
+
+ private:
+#if BUILDFLAG(IS_MAC)
+  CC_SHA256_CTX context_ = {};
+#else
+  CryptSha2Context context_ = {};
+#if BUILDFLAG(IS_WIN)
+  BCRYPT_HASH_HANDLE hash_ = nullptr;
+#endif
+#endif
+};
+
 FILE* OpenBinaryFile(const char* utf8_path, const char* mode) {
   if (!utf8_path || utf8_path[0] == '\0') {
     return nullptr;
@@ -129,6 +213,27 @@ bool CloseOutputStream(FILE* fp) {
   const bool flush_ok = fflush(fp) == 0 && !ferror(fp);
   const bool close_ok = fclose(fp) == 0;
   return flush_ok && close_ok;
+}
+
+// EmbedPDF(baidu-large-attachment-64bit): clone the open file, not its path.
+// A cross-volume source or a filesystem without clones uses the copy loop.
+FILE* TryOpenAttachmentClone(FILE* source, const char* temp_path) {
+#if BUILDFLAG(IS_MAC)
+  struct stat info = {};
+  if (fstat(fileno(source), &info) != 0 || !S_ISREG(info.st_mode) ||
+      info.st_size < 8 * 1024 * 1024 || !(info.st_mode & S_IRUSR) ||
+      (info.st_flags & (UF_IMMUTABLE | SF_IMMUTABLE | UF_APPEND | SF_APPEND)) ||
+      fclonefileat(fileno(source), AT_FDCWD, temp_path, CLONE_NOOWNERCOPY) != 0) {
+    return nullptr;
+  }
+  FILE* snapshot = OpenBinaryFile(temp_path, "rb");
+  if (!snapshot) {
+    UnlinkUtf8File(temp_path);
+  }
+  return snapshot;
+#else
+  return nullptr;
+#endif
 }
 
 void WriteSha256Hex(const std::array<uint8_t, 32>& digest,
@@ -606,15 +711,19 @@ EPDFBaidu_AttachmentWriteFromPath(FPDF_DOCUMENT document,
   }
 
   CryptMd5Context md5 = CryptMd5Start();
-  CryptSha2Context sha256 = {};
-  CryptSha256Start(&sha256);
+  AttachmentSha256 sha256;
 
   if (first_read == 0) {
     fclose(src_fp);
     std::array<uint8_t, 16> md5_digest = {};
     CryptMd5Finish(&md5, md5_digest);
     std::array<uint8_t, 32> sha256_digest = {};
-    CryptSha256Finish(&sha256, sha256_digest);
+    if (!sha256.Finish(sha256_digest)) {
+      if (out_status) {
+        *out_status = kPathStatusCodecFailed;
+      }
+      return 0;
+    }
     RetainPtr<CPDF_Dictionary> stream_dict = BuildEmbeddedFileStreamDict(
         doc, /*total_input=*/0, md5_digest, /*flate_encoded=*/false);
     auto stream = doc->NewIndirect<CPDF_Stream>(DataVector<uint8_t>(),
@@ -629,13 +738,19 @@ EPDFBaidu_AttachmentWriteFromPath(FPDF_DOCUMENT document,
   }
 
   auto first_sample = pdfium::span(buffer).first(first_read);
-  CryptMd5Update(&md5, first_sample);
-  CryptSha256Update(&sha256, first_sample);
-  uint64_t total_input = first_read;
   const bool use_flate = ShouldCompressSample(first_sample);
-
-  FILE* temp_fp = OpenBinaryFile(temp_utf8_path, "wb");
-  if (!temp_fp) {
+  FILE* snapshot = use_flate ? nullptr : TryOpenAttachmentClone(src_fp, temp_utf8_path);
+  const bool cloned = snapshot != nullptr;
+  FILE* temp_fp = nullptr;
+  if (cloned) {
+    // EmbedPDF(baidu-large-attachment-64bit): hash the snapshot from byte zero;
+    // the original may have changed between sampling and cloning.
+    fclose(src_fp);
+    src_fp = snapshot;
+  } else {
+    temp_fp = OpenBinaryFile(temp_utf8_path, "wb");
+  }
+  if (!cloned && !temp_fp) {
     fclose(src_fp);
     if (out_status) {
       *out_status = kPathStatusIoFailed;
@@ -660,31 +775,32 @@ EPDFBaidu_AttachmentWriteFromPath(FPDF_DOCUMENT document,
 
   if (use_flate) {
     deflater = std::make_unique<fxcodec::StreamingFlateDeflater>();
-    if (!deflater->IsValid()) {
-      codec_failed = true;
-    } else if (!deflater->DeflateChunk(first_sample, write_temp_sink)) {
-      codec_failed = !write_failed;
-    }
-  } else {
-    write_temp_sink(first_sample);
+    codec_failed = !deflater->IsValid();
   }
 
+  uint64_t total_input = 0;
+  bool sample_pending = !cloned;
   while (!write_failed && !codec_failed) {
-    const size_t got = fread(buffer.data(), 1, buffer.size(), src_fp);
+    const bool sampled = std::exchange(sample_pending, false);
+    const size_t got =
+        sampled ? first_read : fread(buffer.data(), 1, buffer.size(), src_fp);
     if (got > 0) {
       auto slice = pdfium::span(buffer).first(got);
       CryptMd5Update(&md5, slice);
-      CryptSha256Update(&sha256, slice);
+      if (!sha256.Update(slice)) {
+        codec_failed = true;
+        break;
+      }
       total_input += got;
       if (use_flate) {
         if (!deflater->DeflateChunk(slice, write_temp_sink)) {
           codec_failed = !write_failed;
         }
-      } else {
+      } else if (!cloned) {
         write_temp_sink(slice);
       }
     }
-    if (got < buffer.size()) {
+    if (!sampled && got < buffer.size()) {
       if (ferror(src_fp)) {
         write_failed = true;
       }
@@ -699,8 +815,12 @@ EPDFBaidu_AttachmentWriteFromPath(FPDF_DOCUMENT document,
   }
 
   fclose(src_fp);
-  if (!CloseOutputStream(temp_fp)) {
+  if (temp_fp && !CloseOutputStream(temp_fp)) {
     write_failed = true;
+  }
+  std::array<uint8_t, 32> sha256_digest = {};
+  if (!write_failed && !codec_failed && !sha256.Finish(sha256_digest)) {
+    codec_failed = true;
   }
 
   if (write_failed || codec_failed) {
@@ -713,7 +833,9 @@ EPDFBaidu_AttachmentWriteFromPath(FPDF_DOCUMENT document,
 
   RetainPtr<CFX_FileAccessStream> temp_access =
       CFX_FileAccessStream::CreateFromFilename(temp_utf8_path);
-  if (!temp_access) {
+  if (!temp_access || total_input == 0 ||
+      (cloned && static_cast<uint64_t>(temp_access->GetSize()) != total_input)) {
+    temp_access.Reset();
     UnlinkUtf8File(temp_utf8_path);
     if (out_status) {
       *out_status = kPathStatusIoFailed;
@@ -725,8 +847,6 @@ EPDFBaidu_AttachmentWriteFromPath(FPDF_DOCUMENT document,
 
   std::array<uint8_t, 16> md5_digest = {};
   CryptMd5Finish(&md5, md5_digest);
-  std::array<uint8_t, 32> sha256_digest = {};
-  CryptSha256Finish(&sha256, sha256_digest);
 
   RetainPtr<CPDF_Dictionary> stream_dict = BuildEmbeddedFileStreamDict(
       doc, total_input, md5_digest, /*flate_encoded=*/use_flate);
@@ -778,10 +898,7 @@ EPDFBaidu_AttachmentExtractToPath64(FPDF_ATTACHMENT attachment,
   }
 
   const bool want_sha = out_sha256_hex && sha256_cap >= 65;
-  CryptSha2Context sha256 = {};
-  if (want_sha) {
-    CryptSha256Start(&sha256);
-  }
+  AttachmentSha256 sha256;
 
   DataVector<uint8_t> chunk(kPathExtractChunkBytes);
   uint64_t total = 0;
@@ -805,8 +922,9 @@ EPDFBaidu_AttachmentExtractToPath64(FPDF_ATTACHMENT attachment,
         status = kPathStatusIoFailed;
         break;
       }
-      if (want_sha) {
-        CryptSha256Update(&sha256, pdfium::span(chunk).first(got));
+      if (want_sha && !sha256.Update(pdfium::span(chunk).first(got))) {
+        status = kPathStatusCodecFailed;
+        break;
       }
     }
     if (eof || got == 0) {
@@ -818,6 +936,10 @@ EPDFBaidu_AttachmentExtractToPath64(FPDF_ATTACHMENT attachment,
   if (!CloseOutputStream(dst_fp) && status == kPathStatusSuccess) {
     status = kPathStatusIoFailed;
   }
+  std::array<uint8_t, 32> sha256_digest = {};
+  if (status == kPathStatusSuccess && want_sha && !sha256.Finish(sha256_digest)) {
+    status = kPathStatusCodecFailed;
+  }
 
   if (status != kPathStatusSuccess) {
     UnlinkUtf8File(dst_utf8_path);
@@ -828,8 +950,6 @@ EPDFBaidu_AttachmentExtractToPath64(FPDF_ATTACHMENT attachment,
   }
 
   if (want_sha) {
-    std::array<uint8_t, 32> sha256_digest = {};
-    CryptSha256Finish(&sha256, sha256_digest);
     WriteSha256Hex(sha256_digest, out_sha256_hex, sha256_cap);
   }
   if (out_size) {
@@ -859,8 +979,7 @@ EPDFBaidu_AttachmentDigestSha256(FPDF_ATTACHMENT attachment,
     return 0;
   }
 
-  CryptSha2Context sha256 = {};
-  CryptSha256Start(&sha256);
+  AttachmentSha256 sha256;
   DataVector<uint8_t> chunk(kPathExtractChunkBytes);
   uint64_t total = 0;
   int status = kPathStatusSuccess;
@@ -880,7 +999,10 @@ EPDFBaidu_AttachmentDigestSha256(FPDF_ATTACHMENT attachment,
         status = kPathStatusLimitExceeded;
         break;
       }
-      CryptSha256Update(&sha256, pdfium::span(chunk).first(got));
+      if (!sha256.Update(pdfium::span(chunk).first(got))) {
+        status = kPathStatusCodecFailed;
+        break;
+      }
     }
     if (eof || got == 0) {
       break;
@@ -888,6 +1010,10 @@ EPDFBaidu_AttachmentDigestSha256(FPDF_ATTACHMENT attachment,
   }
 
   EPDFBaidu_AttachmentCloseReader(reader_ptr);
+  std::array<uint8_t, 32> sha256_digest = {};
+  if (status == kPathStatusSuccess && !sha256.Finish(sha256_digest)) {
+    status = kPathStatusCodecFailed;
+  }
   if (status != kPathStatusSuccess) {
     if (out_status) {
       *out_status = status;
@@ -895,8 +1021,6 @@ EPDFBaidu_AttachmentDigestSha256(FPDF_ATTACHMENT attachment,
     return 0;
   }
 
-  std::array<uint8_t, 32> sha256_digest = {};
-  CryptSha256Finish(&sha256, sha256_digest);
   WriteSha256Hex(sha256_digest, out_sha256_hex, sha256_cap);
   if (out_status) {
     *out_status = kPathStatusSuccess;
