@@ -1815,4 +1815,155 @@ TEST_F(EPDFBaiduLargeFileEmbedderTest,
   EXPECT_TRUE(has_non_white);
 }
 
+namespace {
+
+std::vector<uint8_t> BuildDeflatedRgbaPng(int width,
+                                          int height,
+                                          uint8_t alpha_value) {
+  const size_t row_bytes = 1 + static_cast<size_t>(width) * 4;
+  std::vector<uint8_t> raw(row_bytes * static_cast<size_t>(height), 0);
+  for (int y = 0; y < height; ++y) {
+    uint8_t* row = raw.data() + static_cast<size_t>(y) * row_bytes;
+    row[0] = 0;
+    for (int x = 0; x < width; ++x) {
+      row[1 + static_cast<size_t>(x) * 4 + 0] = static_cast<uint8_t>((x * 7 + y) & 0xff);
+      row[1 + static_cast<size_t>(x) * 4 + 1] = static_cast<uint8_t>((x * 13 + y * 3) & 0xff);
+      row[1 + static_cast<size_t>(x) * 4 + 2] = static_cast<uint8_t>((x + y * 19) & 0xff);
+      row[1 + static_cast<size_t>(x) * 4 + 3] = alpha_value;
+    }
+  }
+  DataVector<uint8_t> compressed = FlateModule::Encode(raw, 1);
+  std::vector<uint8_t> png = {0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A};
+  std::vector<uint8_t> ihdr;
+  AppendBe32(&ihdr, static_cast<uint32_t>(width));
+  AppendBe32(&ihdr, static_cast<uint32_t>(height));
+  ihdr.push_back(8);
+  ihdr.push_back(6);  // RGBA
+  ihdr.push_back(0);
+  ihdr.push_back(0);
+  ihdr.push_back(0);
+  AppendPngChunk(&png, "IHDR", ihdr);
+  AppendPngChunk(&png, "IDAT", compressed);
+  AppendPngChunk(&png, "IEND", {});
+  return png;
+}
+
+}  // namespace
+
+TEST_F(EPDFBaiduLargeFileEmbedderTest,
+       OpaqueRgbaOmitsSMaskAndLargePngRendersViaPreviewMip) {
+  ScopedTempDir tmp;
+  ASSERT_TRUE(tmp.IsValid());
+
+  // 1) Opaque RGBA PNG (alpha == 255) omits /SMask and unlinks unused smask temp file.
+  const std::string opaque_path = tmp.Child("opaque_rgba.png");
+  const std::string trans_path = tmp.Child("translucent_rgba.png");
+  ASSERT_TRUE(WriteBytesToFile(opaque_path, BuildDeflatedRgbaPng(64, 64, 255)));
+  ASSERT_TRUE(WriteBytesToFile(trans_path, BuildDeflatedRgbaPng(64, 64, 128)));
+
+  // 2) >32 MiB decoded (>4 MiB compressed or raw large) RGB/RGBA PNG exercises PreviewMip +
+  //    DownsamplingScanlineDecoder + CPDF_DecodedImageStore level reuse across screen/thumb sizes.
+  const std::string huge_opaque_rgba_path = tmp.Child("huge_opaque_rgba.png");
+  ASSERT_TRUE(
+      WriteBytesToFile(huge_opaque_rgba_path, BuildDeflatedRgbaPng(3600, 3200, 255)));
+
+  const std::string base_pdf = tmp.Child("rgba_base.pdf");
+  {
+    ScopedFPDFDocument doc(FPDF_CreateNewDocument());
+    ASSERT_TRUE(doc);
+    ScopedFPDFPage page(FPDFPage_New(doc.get(), 0, 3600, 3200));
+    ASSERT_TRUE(page);
+    EXPECT_TRUE(FPDFPage_GenerateContent(page.get()));
+    page.reset();
+    int save_status = 0;
+    ASSERT_TRUE(EPDFBaidu_SaveAsCopyToPathEx(doc.get(), base_pdf.c_str(),
+                                             FPDF_NO_INCREMENTAL, &save_status));
+  }
+
+  EPDF_SetDecodedImageBudget(64ULL * 1024ULL * 1024ULL);
+
+  EPDF_BASE_DOCUMENT base =
+      EPDFBaidu_LoadBaseDocumentFromPath(base_pdf.c_str(), nullptr);
+  ASSERT_TRUE(base);
+  EPDFLayerOpenStatus open_status = EPDFLayerOpenStatus_kOpenFailed;
+  ScopedFPDFDocument layer(
+      EPDFLayer_OpenLayer(base, nullptr, nullptr, &open_status));
+  ASSERT_TRUE(layer);
+
+  ASSERT_TRUE(EPDFLayer_BeginTransaction(layer.get()));
+  const std::string opq_rgb_tmp = tmp.Child("opq_rgb.tmp");
+  const std::string opq_smask_tmp = tmp.Child("opq_smask.tmp");
+  int dw = 0;
+  int dh = 0;
+  int st = -1;
+  const unsigned int opq_draw = EPDFBaidu_DocImportImageDrawingFromPath(
+      layer.get(), opaque_path.c_str(), opq_rgb_tmp.c_str(),
+      opq_smask_tmp.c_str(), &dw, &dh, nullptr, 0, &st);
+  ASSERT_GT(opq_draw, 0u);
+  EXPECT_EQ(0, access(opq_rgb_tmp.c_str(), F_OK));
+  // Opaque RGBA must NOT retain or attach /SMask temp file!
+  EXPECT_NE(0, access(opq_smask_tmp.c_str(), F_OK));
+
+  const std::string tr_rgb_tmp = tmp.Child("tr_rgb.tmp");
+  const std::string tr_smask_tmp = tmp.Child("tr_smask.tmp");
+  const unsigned int tr_draw = EPDFBaidu_DocImportImageDrawingFromPath(
+      layer.get(), trans_path.c_str(), tr_rgb_tmp.c_str(), tr_smask_tmp.c_str(),
+      &dw, &dh, nullptr, 0, &st);
+  ASSERT_GT(tr_draw, 0u);
+  EXPECT_EQ(0, access(tr_smask_tmp.c_str(), F_OK));
+
+  // Stream huge 3600x3200 (~34.5 MiB decoded) opaque RGBA onto page 0, verify no SMask
+  // and verify rendering at screen (900x800) & thumbnail (180x160) succeeds cleanly.
+  const int p0 = 0;
+  const std::string huge_tmp = tmp.Child("huge_rgb.tmp");
+  const std::string huge_smask_tmp = tmp.Child("huge_smask.tmp");
+  ASSERT_TRUE(EPDFBaidu_PageSetDecorationsFromPath(
+      layer.get(), &p0, 1,
+      "{\"kind\":\"background\",\"asContent\":true,\"fit\":\"stretch\"}",
+      huge_opaque_rgba_path.c_str(), huge_tmp.c_str(), huge_smask_tmp.c_str(),
+      nullptr, 0, &st));
+  EXPECT_EQ(0, access(huge_tmp.c_str(), F_OK));
+  EXPECT_NE(0, access(huge_smask_tmp.c_str(), F_OK));
+  ASSERT_TRUE(EPDFLayer_CommitTransaction(layer.get()));
+
+  {
+    ScopedFPDFPage page0(FPDF_LoadPage(layer.get(), 0));
+    ASSERT_TRUE(page0);
+    ScopedFPDFBitmap screen_bmp(FPDFBitmap_Create(900, 800, 0));
+    FPDFBitmap_FillRect(screen_bmp.get(), 0, 0, 900, 800, 0xffffffff);
+    FPDF_RenderPageBitmap(screen_bmp.get(), page0.get(), 0, 0, 900, 800, 0, 0);
+    const uint8_t* px =
+        static_cast<const uint8_t*>(FPDFBitmap_GetBuffer(screen_bmp.get()));
+    bool non_white = false;
+    for (int i = 0; i < 900 * 800 * 4; i += 4) {
+      if (px[i] != 0xff || px[i + 1] != 0xff || px[i + 2] != 0xff) {
+        non_white = true;
+        break;
+      }
+    }
+    EXPECT_TRUE(non_white);
+  }
+  {
+    ScopedFPDFPage page0(FPDF_LoadPage(layer.get(), 0));
+    ASSERT_TRUE(page0);
+    ScopedFPDFBitmap thumb_bmp(FPDFBitmap_Create(180, 160, 0));
+    FPDFBitmap_FillRect(thumb_bmp.get(), 0, 0, 180, 160, 0xffffffff);
+    FPDF_RenderPageBitmap(thumb_bmp.get(), page0.get(), 0, 0, 180, 160, 0, 0);
+    const uint8_t* px =
+        static_cast<const uint8_t*>(FPDFBitmap_GetBuffer(thumb_bmp.get()));
+    bool non_white = false;
+    for (int i = 0; i < 180 * 160 * 4; i += 4) {
+      if (px[i] != 0xff || px[i + 1] != 0xff || px[i + 2] != 0xff) {
+        non_white = true;
+        break;
+      }
+    }
+    EXPECT_TRUE(non_white);
+  }
+
+  EPDF_SetDecodedImageBudget(0);
+  layer.reset();
+  EPDF_ReleaseBaseDocument(base);
+}
+
 #endif  // defined(ARCH_CPU_64_BITS) && BUILDFLAG(IS_POSIX)

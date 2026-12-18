@@ -26,11 +26,13 @@
 #include "core/fpdfapi/parser/cpdf_document.h"
 #include "core/fpdfapi/parser/cpdf_name.h"
 #include "core/fpdfapi/parser/cpdf_number.h"
+#include "core/fpdfapi/parser/cpdf_parser.h"
 #include "core/fpdfapi/parser/cpdf_stream.h"
 #include "core/fpdfapi/parser/cpdf_stream_acc.h"
 #include "core/fpdfapi/parser/fpdf_parser_decode.h"
 #include "core/fpdfapi/parser/fpdf_parser_utility.h"
 #include "core/fxcodec/basic/basicmodule.h"
+#include "core/fxcodec/flate/flatemodule.h"
 #include "core/fxcodec/fx_codec.h"
 #include "core/fxcodec/icc/icc_transform.h"
 #include "core/fxcodec/jbig2/jbig2_decoder.h"
@@ -139,6 +141,128 @@ CJPX_Decoder::ColorSpaceOption ColorSpaceOptionFromColorSpace(
   return CJPX_Decoder::ColorSpaceOption::kNormal;
 }
 
+// EmbedPDF(baidu-streaming-image-undo): zero-decode scanline wrapper over an
+// in-memory pre-downsampled PreviewMip stored on SelfDeletingFileStream.
+class PreviewMipScanlineDecoder final : public fxcodec::ScanlineDecoder {
+ public:
+  explicit PreviewMipScanlineDecoder(
+      const IFX_SeekableReadStream::PreviewMip* mip)
+      : fxcodec::ScanlineDecoder(mip->width,
+                                 mip->height,
+                                 mip->width,
+                                 mip->height,
+                                 mip->channels,
+                                 8,
+                                 mip->width * mip->channels),
+        mip_(mip),
+        row_(static_cast<size_t>(mip->width) * mip->channels) {}
+
+  ~PreviewMipScanlineDecoder() override {
+    last_scanline_ = pdfium::span<uint8_t>();
+  }
+
+  uint32_t GetSrcOffset() override { return 0; }
+
+ protected:
+  bool Rewind() override {
+    cursor_ = 0;
+    return mip_ != nullptr;
+  }
+
+  pdfium::span<uint8_t> GetNextLine() override {
+    if (!mip_ || cursor_ >= static_cast<int>(mip_->height)) {
+      std::ranges::fill(row_, 0);
+      return row_;
+    }
+    const size_t row_bytes = row_.size();
+    const size_t offset = static_cast<size_t>(cursor_) * row_bytes;
+    ++cursor_;
+    if (offset + row_bytes <= mip_->pixels.size()) {
+      fxcrt::Copy(pdfium::span(mip_->pixels).subspan(offset, row_bytes), row_);
+    } else {
+      std::ranges::fill(row_, 0);
+    }
+    return row_;
+  }
+
+ private:
+  const IFX_SeekableReadStream::PreviewMip* mip_ = nullptr;
+  DataVector<uint8_t> row_;
+  int cursor_ = 0;
+};
+
+// EmbedPDF(baidu-streaming-image-undo): streaming 2^skip box-filter downsampler
+// over any 8 bpc 1/3-channel natural-order ScanlineDecoder for large Flate
+// images, emitting (w >> skip) x (h >> skip) in O(width) row scratch memory.
+class DownsamplingScanlineDecoder final : public fxcodec::ScanlineDecoder {
+ public:
+  DownsamplingScanlineDecoder(std::unique_ptr<fxcodec::ScanlineDecoder> inner,
+                              uint8_t skip_levels)
+      : fxcodec::ScanlineDecoder(inner->GetWidth(),
+                                 inner->GetHeight(),
+                                 inner->GetWidth() >> skip_levels,
+                                 inner->GetHeight() >> skip_levels,
+                                 inner->CountComps(),
+                                 inner->GetBPC(),
+                                 (inner->GetWidth() >> skip_levels) *
+                                     inner->CountComps()),
+        inner_(std::move(inner)),
+        step_(1u << skip_levels),
+        shift2_(skip_levels * 2u),
+        accum_(static_cast<size_t>(output_width_) * comps_, 0),
+        out_row_(static_cast<size_t>(output_width_) * comps_) {
+    scanlines_are_bgr_ = inner_->ScanlinesAreBgr();
+  }
+
+  ~DownsamplingScanlineDecoder() override {
+    last_scanline_ = pdfium::span<uint8_t>();
+  }
+
+  uint32_t GetSrcOffset() override {
+    return inner_ ? inner_->GetSrcOffset() : 0;
+  }
+
+ protected:
+  bool Rewind() override {
+    inner_line_ = 0;
+    return inner_ != nullptr;
+  }
+
+  pdfium::span<uint8_t> GetNextLine() override {
+    std::ranges::fill(accum_, 0u);
+    const uint32_t comps = static_cast<uint32_t>(comps_);
+    const uint32_t used_w = static_cast<uint32_t>(output_width_) * step_;
+    for (uint32_t dy = 0; dy < step_; ++dy) {
+      pdfium::span<const uint8_t> src = inner_->GetScanline(inner_line_++);
+      if (src.size() < static_cast<size_t>(used_w) * comps) {
+        continue;
+      }
+      for (uint32_t ox = 0; ox < static_cast<uint32_t>(output_width_); ++ox) {
+        const size_t base = static_cast<size_t>(ox) * step_ * comps;
+        const size_t dst = static_cast<size_t>(ox) * comps;
+        for (uint32_t dx = 0; dx < step_; ++dx) {
+          for (uint32_t c = 0; c < comps; ++c) {
+            accum_[dst + c] += src[base + static_cast<size_t>(dx) * comps + c];
+          }
+        }
+      }
+    }
+    const uint32_t round_bias = 1u << (shift2_ - 1u);
+    for (size_t i = 0; i < out_row_.size(); ++i) {
+      out_row_[i] = static_cast<uint8_t>((accum_[i] + round_bias) >> shift2_);
+    }
+    return out_row_;
+  }
+
+ private:
+  std::unique_ptr<fxcodec::ScanlineDecoder> inner_;
+  const uint32_t step_;
+  const uint32_t shift2_;
+  std::vector<uint32_t> accum_;
+  DataVector<uint8_t> out_row_;
+  int inner_line_ = 0;
+};
+
 }  // namespace
 
 CPDF_DIB::CPDF_DIB(CPDF_Document* doc, RetainPtr<const CPDF_Stream> pStream)
@@ -211,6 +335,11 @@ CPDF_DIB::LoadState CPDF_DIB::StartLoadDIBBase(
   has_mask_ = bHasMask;
   group_family_ = GroupFamily;
   load_mask_ = bLoadMask;
+  // EmbedPDF(baidu-streaming-image-undo): reset streaming Flate/downsampling state.
+  max_size_required_ = max_size_required;
+  skips_resolution_levels_ = false;
+  use_streaming_flate_file_ = false;
+  flate_decode_parms_.Reset();
 
   if (!stream_->IsInline()) {
     pFormResources = nullptr;
@@ -250,7 +379,9 @@ CPDF_DIB::LoadState CPDF_DIB::ContinueLoadDIBBase(PauseIndicatorIface* pPause) {
     return ContinueLoadMaskDIB(pPause);
   }
 
-  ByteString decoder = stream_acc_->GetImageDecoder();
+  // EmbedPDF(baidu-streaming-image-undo): `stream_acc_` is null on streaming file Flate path.
+  ByteString decoder =
+      stream_acc_ ? stream_acc_->GetImageDecoder() : ByteString();
   if (decoder == "JPXDecode") {
     return LoadState::kFail;
   }
@@ -457,6 +588,63 @@ bool CPDF_DIB::GetDecodeAndMaskArray() {
 }
 
 CPDF_DIB::LoadState CPDF_DIB::CreateDecoder(uint8_t resolution_levels_to_skip) {
+  // EmbedPDF(baidu-streaming-image-undo): streaming file-backed Flate + mip downsampler.
+  if (use_streaming_flate_file_) {
+    if (do_bpc_check_ && bpc_ == 0) {
+      return LoadState::kFail;
+    }
+    const bool can_downsample =
+        bpc_ == 8 && !image_mask_ && !color_key_ &&
+        (components_ == 1 || components_ == 3);
+    if (can_downsample && resolution_levels_to_skip > 0) {
+      if (RetainPtr<IFX_SeekableReadStream> view = stream_->BackingView()) {
+        const IFX_SeekableReadStream::PreviewMip* mip = view->GetPreviewMip();
+        if (mip && mip->channels == components_ &&
+            resolution_levels_to_skip >= mip->skip_levels &&
+            mip->width > 0 && mip->height > 0) {
+          decoder_ = std::make_unique<PreviewMipScanlineDecoder>(mip);
+          SetWidth(decoder_->GetWidth());
+          SetHeight(decoder_->GetHeight());
+          resolution_levels_to_skip_ = mip->skip_levels;
+          skips_resolution_levels_ = true;
+          return LoadState::kSuccess;
+        }
+      }
+    }
+    RetainPtr<const CPDF_Stream> held_stream = stream_;
+    const FX_FILESIZE raw_size =
+        pdfium::checked_cast<FX_FILESIZE>(stream_->GetRawSize());
+    decoder_ = CreateFlateFileDecoder(
+        [held_stream](FX_FILESIZE offset, pdfium::span<uint8_t> dst) {
+          return held_stream->ReadRawBlock(dst, offset);
+        },
+        raw_size, GetWidth(), GetHeight(), components_, bpc_,
+        flate_decode_parms_.Get());
+    if (!decoder_) {
+      return LoadState::kFail;
+    }
+    const uint64_t decoded_bytes = static_cast<uint64_t>(GetWidth()) *
+                                   static_cast<uint64_t>(GetHeight()) *
+                                   components_;
+    if (can_downsample && resolution_levels_to_skip > 0 &&
+        decoded_bytes >= 32ULL * 1024ULL * 1024ULL) {
+      uint8_t skip = std::min<uint8_t>(resolution_levels_to_skip, 6);
+      while (skip > 0 &&
+             ((GetWidth() >> skip) < 1 || (GetHeight() >> skip) < 1)) {
+        --skip;
+      }
+      if (skip > 0) {
+        decoder_ = std::make_unique<DownsamplingScanlineDecoder>(
+            std::move(decoder_), skip);
+        SetWidth(decoder_->GetWidth());
+        SetHeight(decoder_->GetHeight());
+        resolution_levels_to_skip_ = skip;
+        skips_resolution_levels_ = true;
+      }
+    }
+    return LoadState::kSuccess;
+  }
+
   ByteString decoder = stream_acc_->GetImageDecoder();
   if (decoder.IsEmpty()) {
     return LoadState::kSuccess;
@@ -488,8 +676,48 @@ CPDF_DIB::LoadState CPDF_DIB::CreateDecoder(uint8_t resolution_levels_to_skip) {
   if (decoder == "CCITTFaxDecode") {
     decoder_ = CreateFaxDecoder(src_span, GetWidth(), GetHeight(), pParams);
   } else if (decoder == "FlateDecode") {
+    // EmbedPDF(baidu-streaming-image-undo): PreviewMip / downsampled large Flate decode.
+    const bool can_downsample =
+        bpc_ == 8 && !image_mask_ && !color_key_ &&
+        (components_ == 1 || components_ == 3);
+    if (can_downsample && resolution_levels_to_skip > 0) {
+      if (RetainPtr<IFX_SeekableReadStream> view = stream_->BackingView()) {
+        const IFX_SeekableReadStream::PreviewMip* mip = view->GetPreviewMip();
+        if (mip && mip->channels == components_ &&
+            resolution_levels_to_skip >= mip->skip_levels &&
+            mip->width > 0 && mip->height > 0) {
+          decoder_ = std::make_unique<PreviewMipScanlineDecoder>(mip);
+          SetWidth(decoder_->GetWidth());
+          SetHeight(decoder_->GetHeight());
+          resolution_levels_to_skip_ = mip->skip_levels;
+          skips_resolution_levels_ = true;
+          return LoadState::kSuccess;
+        }
+      }
+    }
     decoder_ = CreateFlateDecoder(src_span, GetWidth(), GetHeight(),
                                   components_, bpc_, pParams);
+    if (decoder_) {
+      const uint64_t decoded_bytes = static_cast<uint64_t>(GetWidth()) *
+                                     static_cast<uint64_t>(GetHeight()) *
+                                     components_;
+      if (can_downsample && resolution_levels_to_skip > 0 &&
+          decoded_bytes >= 32ULL * 1024ULL * 1024ULL) {
+        uint8_t skip = std::min<uint8_t>(resolution_levels_to_skip, 6);
+        while (skip > 0 &&
+               ((GetWidth() >> skip) < 1 || (GetHeight() >> skip) < 1)) {
+          --skip;
+        }
+        if (skip > 0) {
+          decoder_ = std::make_unique<DownsamplingScanlineDecoder>(
+              std::move(decoder_), skip);
+          SetWidth(decoder_->GetWidth());
+          SetHeight(decoder_->GetHeight());
+          resolution_levels_to_skip_ = skip;
+          skips_resolution_levels_ = true;
+        }
+      }
+    }
   } else if (decoder == "RunLengthDecode") {
     decoder_ = BasicModule::CreateRunLengthDecoder(
         src_span, GetWidth(), GetHeight(), components_, bpc_);
@@ -834,6 +1062,35 @@ bool CPDF_DIB::LoadInternal(const CPDF_Dictionary* pFormResources,
     return false;
   }
 
+  // EmbedPDF(baidu-streaming-image-undo): stream large file-backed FlateDecode
+  // image streams (>4 MiB) in O(1) memory via BackingView without loading a
+  // full contiguous compressed buffer in CPDF_StreamAcc (skip if base doc uses
+  // an active decryptor that CPDF_StreamAcc handles).
+  static constexpr size_t kStreamingFlateMinBytes = 4 * 1024 * 1024;
+  if (stream_->IsFileBased() && stream_->GetRawSize() > kStreamingFlateMinBytes) {
+    RetainPtr<IFX_SeekableReadStream> view = stream_->BackingView();
+    const bool safe_unencrypted_view =
+        (view && view->IsSelfContained()) ||
+        (!document_ || !document_->GetParser() ||
+         !document_->GetParser()->GetEncryptDict());
+    if (safe_unencrypted_view) {
+      std::optional<DecoderArray> decoders =
+          GetDecoderArray(stream_->GetDict());
+      if (decoders.has_value() && decoders->size() == 1) {
+        const ByteString& filter = decoders->front().first;
+        if (filter == "FlateDecode" || filter == "Fl") {
+          RetainPtr<const CPDF_Dictionary> parms =
+              ToDictionary(decoders->front().second);
+          if (!decoders->front().second || parms) {
+            use_streaming_flate_file_ = true;
+            flate_decode_parms_ = std::move(parms);
+            return true;
+          }
+        }
+      }
+    }
+  }
+
   stream_acc_ = pdfium::MakeRetain<CPDF_StreamAcc>(stream_);
   stream_acc_->LoadAllDataImageAcc(src_size.ValueOrDie());
   return !stream_acc_->GetSpan().empty();
@@ -851,14 +1108,18 @@ CPDF_DIB::LoadState CPDF_DIB::StartLoadMask() {
     dict->SetNewFor<CPDF_Number>("Height", jpx_inline_data_.height);
     dict->SetNewFor<CPDF_Number>("BitsPerComponent", 8);
 
-    return StartLoadMaskDIB(pdfium::MakeRetain<CPDF_Stream>(
-        jpx_inline_data_.data, std::move(dict)));
+    // EmbedPDF(baidu-streaming-image-undo): forward required size to mask for downsampling.
+    return StartLoadMaskDIB(
+        pdfium::MakeRetain<CPDF_Stream>(jpx_inline_data_.data, std::move(dict)),
+        max_size_required_);
   }
 
   RetainPtr<const CPDF_Stream> mask(dict_->GetStreamFor("SMask"));
   if (!mask) {
     mask = ToStream(dict_->GetDirectObjectFor("Mask"));
-    return mask ? StartLoadMaskDIB(std::move(mask)) : LoadState::kSuccess;
+    // EmbedPDF(baidu-streaming-image-undo): forward required size to mask.
+    return mask ? StartLoadMaskDIB(std::move(mask), max_size_required_)
+                : LoadState::kSuccess;
   }
 
   RetainPtr<const CPDF_Array> pMatte = mask->GetDict()->GetArrayFor("Matte");
@@ -872,7 +1133,8 @@ CPDF_DIB::LoadState CPDF_DIB::StartLoadMask() {
         ArgbEncode(0, FXSYS_roundf(rgb.red * 255),
                    FXSYS_roundf(rgb.green * 255), FXSYS_roundf(rgb.blue * 255));
   }
-  return StartLoadMaskDIB(std::move(mask));
+  // EmbedPDF(baidu-streaming-image-undo): forward required size to mask.
+  return StartLoadMaskDIB(std::move(mask), max_size_required_);
 }
 
 CPDF_DIB::LoadState CPDF_DIB::ContinueLoadMaskDIB(PauseIndicatorIface* pPause) {
@@ -897,14 +1159,17 @@ RetainPtr<CPDF_DIB> CPDF_DIB::DetachMask() {
 }
 
 bool CPDF_DIB::IsJBigImage() const {
-  return stream_acc_->GetImageDecoder() == "JBIG2Decode";
+  return stream_acc_ && stream_acc_->GetImageDecoder() == "JBIG2Decode";
 }
 
-// EmbedPDF(decoded-image-store): the store keeps a JPX decode per resolution
-// levels skipped. ResolutionLevelsToSkip() is upstream's computation, moved
-// out of StartLoadDIBBase().
+// EmbedPDF(decoded-image-store): the store keeps a JPX, DCT, or
+// downsampled large Flate decode per resolution levels skipped.
 bool CPDF_DIB::SkipsResolutionLevels() const {
-  const ByteString& decoder = stream_acc_->GetImageDecoder();
+  if (skips_resolution_levels_) {
+    return true;
+  }
+  const ByteString decoder =
+      stream_acc_ ? stream_acc_->GetImageDecoder() : ByteString();
   return decoder == "JPXDecode" || decoder == "DCTDecode";
 }
 
@@ -920,12 +1185,14 @@ uint8_t CPDF_DIB::ResolutionLevelsToSkip(int width,
                                      height / max_size_required.height))));
 }
 
+// EmbedPDF(baidu-streaming-image-undo): pass required size when loading mask DIB.
 CPDF_DIB::LoadState CPDF_DIB::StartLoadMaskDIB(
-    RetainPtr<const CPDF_Stream> mask_stream) {
+    RetainPtr<const CPDF_Stream> mask_stream,
+    const CFX_Size& max_size_required) {
   mask_ = pdfium::MakeRetain<CPDF_DIB>(document_, std::move(mask_stream));
-  LoadState ret =
-      mask_->StartLoadDIBBase(false, nullptr, nullptr,
-                              CPDF_ColorSpace::Family::kUnknown, false, {0, 0});
+  LoadState ret = mask_->StartLoadDIBBase(
+      false, nullptr, nullptr, CPDF_ColorSpace::Family::kUnknown, false,
+      max_size_required);
   if (ret == LoadState::kContinue) {
     if (status_ == LoadState::kFail) {
       status_ = LoadState::kContinue;
@@ -1202,7 +1469,8 @@ pdfium::span<const uint8_t> CPDF_DIB::GetScanline(int line) const {
     src_line = cached_bitmap_->GetScanline(line);
   } else if (decoder_) {
     src_line = decoder_->GetScanline(line);
-  } else if (stream_acc_->GetSize() > line * src_pitch_value) {
+  // EmbedPDF(baidu-streaming-image-undo): guard null stream_acc_ on file Flate path.
+  } else if (stream_acc_ && stream_acc_->GetSize() > line * src_pitch_value) {
     pdfium::span<const uint8_t> remaining_bytes =
         stream_acc_->GetSpan().subspan(line * src_pitch_value);
     if (remaining_bytes.size() >= src_pitch_value) {

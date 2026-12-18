@@ -130,6 +130,16 @@ std::optional<CPDF_DecodedImageStore::Decoded> CPDF_DecodedImageStore::Find(
   if (it == index_.end()) {
     it = index_.find(Slot(key, levels_to_skip));
   }
+  // EmbedPDF(baidu-streaming-image-undo): reuse any higher-resolution stored
+  // decode (`s < levels_to_skip`) when rendering smaller sizes/thumbnails.
+  if (it == index_.end() && levels_to_skip > 0) {
+    for (int s = static_cast<int>(levels_to_skip) - 1; s >= 0; --s) {
+      it = index_.find(Slot(key, static_cast<uint8_t>(s)));
+      if (it != index_.end()) {
+        break;
+      }
+    }
+  }
   if (it == index_.end()) {
     return std::nullopt;
   }

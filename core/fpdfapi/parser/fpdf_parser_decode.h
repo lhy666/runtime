@@ -10,6 +10,7 @@
 #include <stdint.h>
 
 #include <array>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -18,6 +19,7 @@
 #include "core/fxcodec/data_and_bytes_consumed.h"
 #include "core/fxcrt/data_vector.h"
 #include "core/fxcrt/fx_string.h"
+#include "core/fxcrt/fx_types.h"
 #include "core/fxcrt/retain_ptr.h"
 #include "core/fxcrt/span.h"
 
@@ -58,6 +60,17 @@ std::unique_ptr<fxcodec::ScanlineDecoder> CreateFaxDecoder(
 
 std::unique_ptr<fxcodec::ScanlineDecoder> CreateFlateDecoder(
     pdfium::span<const uint8_t> src_span,
+    int width,
+    int height,
+    int nComps,
+    int bpc,
+    const CPDF_Dictionary* pParams);
+
+// EmbedPDF(baidu-streaming-image-undo): file-backed streaming Flate decoder
+// avoiding contiguous compressed stream loads on multi-hundred-MB images.
+std::unique_ptr<fxcodec::ScanlineDecoder> CreateFlateFileDecoder(
+    std::function<bool(FX_FILESIZE offset, pdfium::span<uint8_t> dst)> block_reader,
+    FX_FILESIZE src_size,
     int width,
     int height,
     int nComps,

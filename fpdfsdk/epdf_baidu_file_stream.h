@@ -8,12 +8,16 @@
 #include <stdio.h>
 
 #include <array>
+#include <cstring>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <utility>
 
 #include "build/build_config.h"
+#include "core/fdrm/fx_crypt_sha.h"
 #include "core/fpdfapi/parser/cpdf_number.h"
+#include "core/fxcodec/flate/flatemodule.h"
 #include "core/fxcrt/bytestring.h"
 #include "core/fxcrt/cfx_fileaccess_stream.h"
 #include "core/fxcrt/compiler_specific.h"
@@ -35,7 +39,99 @@ inline constexpr int kPathStatusLimitExceeded = 3;
 inline constexpr int kPathStatusIoFailed = 4;
 
 inline constexpr size_t kPathIngestChunkBytes = 1024 * 1024;
-inline constexpr size_t kPathExtractChunkBytes = 256 * 1024;
+inline constexpr size_t kPathExtractChunkBytes = 1024 * 1024;
+inline constexpr uint64_t kExactStreamShaLimitBytes = 16ULL * 1024ULL * 1024ULL;
+inline constexpr size_t kFingerprintEdgeBytes = 64 * 1024;
+
+// Incremental digest for SelfDeletingFileStream raw bytes: exact SHA-256 up to
+// 16 MiB, and SIMD CRC-32 + 64 KiB head/tail + byte length hashed into SHA-256
+// above 16 MiB so 750+ MiB image streams digest in milliseconds.
+class FastStreamFingerprintSha256 {
+ public:
+  FastStreamFingerprintSha256() {
+    CryptSha256Start(&exact_sha_);
+    tail_.fill(0);
+  }
+
+  void Update(pdfium::span<const uint8_t> data) {
+    if (data.empty()) {
+      return;
+    }
+    total_bytes_ += data.size();
+    crc_ = fxcodec::ComputeCrc32(crc_, data);
+    if (!exact_overflowed_) {
+      if (total_bytes_ <= kExactStreamShaLimitBytes) {
+        CryptSha256Update(&exact_sha_, data);
+      } else {
+        exact_overflowed_ = true;
+      }
+    }
+    if (head_len_ < kFingerprintEdgeBytes) {
+      const size_t copy = std::min(kFingerprintEdgeBytes - head_len_, data.size());
+      std::memcpy(head_.data() + head_len_, data.data(), copy);
+      head_len_ += copy;
+    }
+    if (data.size() >= kFingerprintEdgeBytes) {
+      std::memcpy(tail_.data(), data.data() + (data.size() - kFingerprintEdgeBytes),
+                  kFingerprintEdgeBytes);
+      tail_pos_ = 0;
+      tail_full_ = true;
+    } else {
+      for (uint8_t b : data) {
+        tail_[tail_pos_] = b;
+        tail_pos_ = (tail_pos_ + 1) % kFingerprintEdgeBytes;
+        if (tail_pos_ == 0) {
+          tail_full_ = true;
+        }
+      }
+    }
+  }
+
+  std::array<uint8_t, 32> Finish() {
+    std::array<uint8_t, 32> out = {};
+    if (!exact_overflowed_) {
+      CryptSha256Finish(&exact_sha_, out);
+      return out;
+    }
+    CryptSha2Context summary;
+    CryptSha256Start(&summary);
+    const char tag[] = "EPDF-FAST-STREAM-V1";
+    CryptSha256Update(&summary,
+                      UNSAFE_BUFFERS(pdfium::span<const uint8_t>(
+                          reinterpret_cast<const uint8_t*>(tag), sizeof(tag) - 1)));
+    std::array<uint8_t, 12> meta = {};
+    for (int i = 0; i < 8; ++i) {
+      meta[i] = static_cast<uint8_t>((total_bytes_ >> (i * 8)) & 0xffu);
+    }
+    for (int i = 0; i < 4; ++i) {
+      meta[8 + i] = static_cast<uint8_t>((crc_ >> (i * 8)) & 0xffu);
+    }
+    CryptSha256Update(&summary, meta);
+    CryptSha256Update(&summary, pdfium::span(head_).first(head_len_));
+    if (tail_full_) {
+      if (tail_pos_ > 0) {
+        CryptSha256Update(
+            &summary, pdfium::span(tail_).subspan(tail_pos_, kFingerprintEdgeBytes - tail_pos_));
+        CryptSha256Update(&summary, pdfium::span(tail_).first(tail_pos_));
+      } else {
+        CryptSha256Update(&summary, tail_);
+      }
+    }
+    CryptSha256Finish(&summary, out);
+    return out;
+  }
+
+ private:
+  CryptSha2Context exact_sha_ = {};
+  bool exact_overflowed_ = false;
+  uint64_t total_bytes_ = 0;
+  uint32_t crc_ = 0;
+  std::array<uint8_t, kFingerprintEdgeBytes> head_ = {};
+  size_t head_len_ = 0;
+  std::array<uint8_t, kFingerprintEdgeBytes> tail_ = {};
+  size_t tail_pos_ = 0;
+  bool tail_full_ = false;
+};
 
 inline FILE* OpenBinaryFile(const char* utf8_path, const char* mode) {
   if (!utf8_path || utf8_path[0] == '\0') {
@@ -123,6 +219,14 @@ class SelfDeletingFileStream final : public IFX_SeekableReadStream {
     return true;
   }
 
+  const PreviewMip* GetPreviewMip() const override {
+    return preview_mip_.get();
+  }
+
+  void SetPreviewMip(std::unique_ptr<PreviewMip> mip) {
+    preview_mip_ = std::move(mip);
+  }
+
   bool ReadBlockAtOffset(pdfium::span<uint8_t> buffer,
                          FX_FILESIZE offset) override {
     if (buffer.empty()) {
@@ -135,10 +239,12 @@ class SelfDeletingFileStream final : public IFX_SeekableReadStream {
   SelfDeletingFileStream(
       RetainPtr<CFX_FileAccessStream> stream,
       ByteString temp_path,
-      std::optional<std::array<uint8_t, 32>> known_sha256 = std::nullopt)
+      std::optional<std::array<uint8_t, 32>> known_sha256 = std::nullopt,
+      std::unique_ptr<PreviewMip> preview_mip = nullptr)
       : stream_(std::move(stream)),
         temp_path_(std::move(temp_path)),
-        known_sha256_(known_sha256) {}
+        known_sha256_(known_sha256),
+        preview_mip_(std::move(preview_mip)) {}
 
   ~SelfDeletingFileStream() override {
     stream_.Reset();
@@ -148,6 +254,7 @@ class SelfDeletingFileStream final : public IFX_SeekableReadStream {
   RetainPtr<CFX_FileAccessStream> stream_;
   ByteString temp_path_;
   std::optional<std::array<uint8_t, 32>> known_sha256_;
+  std::unique_ptr<PreviewMip> preview_mip_;
 };
 
 }  // namespace epdf_baidu

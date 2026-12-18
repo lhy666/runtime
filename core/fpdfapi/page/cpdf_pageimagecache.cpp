@@ -367,8 +367,8 @@ void CPDF_PageImageCache::Entry::ContinueGetCachedBitmap(
   std::optional<uint8_t> levels_skipped;
   if (dib->SkipsResolutionLevels()) {
     levels_skipped = dib->resolution_levels_to_skip();
-    // Keep only what a request with the key's levels would decode.
-    if (levels_skipped.value() != store_levels_) {
+    // EmbedPDF(baidu-streaming-image-undo): keep decodes at or above requested resolution (`levels_skipped <= store_levels_`).
+    if (levels_skipped.value() > store_levels_) {
       store_key.reset();
     }
   }

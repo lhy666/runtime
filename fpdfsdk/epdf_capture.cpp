@@ -475,6 +475,8 @@ class CaptureWriter {
   std::set<uint32_t> visited_;
   std::deque<uint32_t> pending_;
   std::map<uint32_t, RetainPtr<CPDF_Object>> objects_;
+  // EmbedPDF(baidu-streaming-image-undo): object numbers of large file-backed
+  // streams referenced by digest manifests so import/undo validates their sizes.
   std::map<uint32_t, int64_t> referenced_file_streams_;
 };
 

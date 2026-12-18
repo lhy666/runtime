@@ -15,6 +15,7 @@
 
 #include "core/fxcodec/data_and_bytes_consumed.h"
 #include "core/fxcrt/data_vector.h"
+#include "core/fxcrt/fx_types.h"
 #include "core/fxcrt/span.h"
 
 // EmbedPDF(sliced-load): FlateUncompressor below holds a zlib stream.
@@ -155,8 +156,27 @@ class StreamingZlibValidator {
 
 class FlateModule {
  public:
+  // EmbedPDF(baidu-streaming-image-undo): seekable chunk reader callback for
+  // streaming file-backed FlateDecode images without allocating full RAM buffers.
+  using RawBlockReadFn =
+      std::function<bool(FX_FILESIZE offset, pdfium::span<uint8_t> dst)>;
+
   static std::unique_ptr<ScanlineDecoder> CreateDecoder(
       pdfium::span<const uint8_t> src_span,
+      int width,
+      int height,
+      int nComps,
+      int bpc,
+      int predictor,
+      int Colors,
+      int BitsPerComponent,
+      int Columns);
+
+  // EmbedPDF(baidu-streaming-image-undo): file-backed streaming Flate decoder
+  // with O(1) compressed input buffer (256 KiB).
+  static std::unique_ptr<ScanlineDecoder> CreateFileDecoder(
+      RawBlockReadFn block_reader,
+      FX_FILESIZE src_size,
       int width,
       int height,
       int nComps,

@@ -374,6 +374,27 @@ std::unique_ptr<ScanlineDecoder> CreateFlateDecoder(
       decode_vars.colors, decode_vars.bits_per_component, decode_vars.columns);
 }
 
+// EmbedPDF(baidu-streaming-image-undo): file-backed streaming Flate decoder.
+std::unique_ptr<ScanlineDecoder> CreateFlateFileDecoder(
+    FlateModule::RawBlockReadFn block_reader,
+    FX_FILESIZE src_size,
+    int width,
+    int height,
+    int nComps,
+    int bpc,
+    const CPDF_Dictionary* pParams) {
+  std::optional<fxcodec::DecodeParams> decode_params =
+      GetAndCheckDecodeParams(pParams);
+  if (!decode_params.has_value()) {
+    return nullptr;
+  }
+  const fxcodec::DecodeParams& decode_vars = decode_params.value();
+  return FlateModule::CreateFileDecoder(
+      std::move(block_reader), src_size, width, height, nComps, bpc,
+      decode_vars.predictor, decode_vars.colors, decode_vars.bits_per_component,
+      decode_vars.columns);
+}
+
 #if defined(PDF_ENABLE_BROTLI)
 DataAndBytesConsumed BrotliDecode(pdfium::span<const uint8_t> src_span,
                                   const CPDF_Dictionary* params,

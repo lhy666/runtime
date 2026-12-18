@@ -14,6 +14,7 @@
 
 #include "core/fpdfapi/page/cpdf_colorspace.h"
 #include "core/fxcrt/data_vector.h"
+#include "core/fxcrt/fx_coordinates.h"
 #include "core/fxcrt/retain_ptr.h"
 #include "core/fxcrt/span.h"
 #include "core/fxcrt/unowned_ptr.h"
@@ -98,7 +99,9 @@ class CPDF_DIB final : public CFX_DIBBase {
                     const CPDF_Dictionary* pPageResources);
   bool ContinueInternal();
   LoadState StartLoadMask();
-  LoadState StartLoadMaskDIB(RetainPtr<const CPDF_Stream> mask_stream);
+  // EmbedPDF(baidu-streaming-image-undo): propagate required size to mask DIB.
+  LoadState StartLoadMaskDIB(RetainPtr<const CPDF_Stream> mask_stream,
+                             const CFX_Size& max_size_required);
   LoadState ContinueLoadMaskDIB(PauseIndicatorIface* pPause);
   bool LoadColorInfo(const CPDF_Dictionary* pFormResources,
                      const CPDF_Dictionary* pPageResources);
@@ -145,7 +148,14 @@ class CPDF_DIB final : public CFX_DIBBase {
   uint32_t matte_color_ = 0;
   LoadState status_ = LoadState::kFail;
   // EmbedPDF(decoded-image-store): see resolution_levels_to_skip().
+  CFX_Size max_size_required_;
   uint8_t resolution_levels_to_skip_ = 0;
+  // EmbedPDF(baidu-streaming-image-undo): true when the current Flate decoder
+  // used PreviewMip / DownsamplingScanlineDecoder to downsample by 2^skip, and
+  // true when bypassing CPDF_StreamAcc via a streaming file-backed decoder.
+  bool skips_resolution_levels_ = false;
+  bool use_streaming_flate_file_ = false;
+  RetainPtr<const CPDF_Dictionary> flate_decode_parms_;
   bool load_mask_ = false;
   bool default_decode_ = true;
   bool image_mask_ = false;

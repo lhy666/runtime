@@ -11,6 +11,7 @@
 #include <stdint.h>
 
 #include <array>
+#include <vector>
 
 #include "core/fxcrt/bytestring.h"
 #include "core/fxcrt/fx_types.h"
@@ -79,6 +80,18 @@ class IFX_SeekableReadStream : virtual public Retainable,
   virtual bool TryGetKnownSha256(std::array<uint8_t, 32>* out_sha256) const {
     return false;
   }
+
+  // EmbedPDF(baidu-streaming-image-undo): optional pre-downsampled raw image
+  // scanlines (natural RGB/Gray byte order, 8 bpc) cached on the stream for
+  // instant thumbnail / viewport rendering without re-inflating huge streams.
+  struct PreviewMip {
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint8_t skip_levels = 0;
+    uint8_t channels = 0;
+    std::vector<uint8_t> pixels;
+  };
+  virtual const PreviewMip* GetPreviewMip() const { return nullptr; }
 };
 
 class IFX_SeekableStream : public IFX_SeekableReadStream,

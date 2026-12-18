@@ -101,6 +101,41 @@ bool FlateOutput(z_stream* context, pdfium::span<uint8_t> dest_span) {
   return ret;
 }
 
+// EmbedPDF(baidu-streaming-image-undo): inflate into `dest_span` while pulling
+// compressed chunks on demand from a seekable file reader.
+void FlateOutputFromReader(z_stream* context,
+                           const FlateModule::RawBlockReadFn& reader,
+                           FX_FILESIZE src_size,
+                           FX_FILESIZE* src_offset,
+                           pdfium::span<uint8_t> in_buf,
+                           pdfium::span<uint8_t> dest_span) {
+  context->next_out = dest_span.data();
+  const uint32_t want = pdfium::checked_cast<uint32_t>(dest_span.size());
+  context->avail_out = want;
+  while (context->avail_out > 0) {
+    if (context->avail_in == 0 && *src_offset < src_size) {
+      const size_t step = static_cast<size_t>(std::min<FX_FILESIZE>(
+          src_size - *src_offset, static_cast<FX_FILESIZE>(in_buf.size())));
+      auto slice = in_buf.first(step);
+      if (!reader || !reader(*src_offset, slice)) {
+        break;
+      }
+      *src_offset += static_cast<FX_FILESIZE>(step);
+      context->next_in = slice.data();
+      context->avail_in = static_cast<uint32_t>(step);
+    }
+    const int rc = inflate(context, Z_SYNC_FLUSH);
+    if (rc == Z_STREAM_END || (rc != Z_OK && rc != Z_BUF_ERROR)) {
+      break;
+    }
+    if (rc == Z_BUF_ERROR && context->avail_in == 0 && *src_offset >= src_size) {
+      break;
+    }
+  }
+  const size_t produced = static_cast<size_t>(want - context->avail_out);
+  std::ranges::fill(dest_span.subspan(produced), 0);
+}
+
 uint32_t FlateGetAvailOut(z_stream* context) {
   return context->avail_out;
 }
@@ -540,6 +575,182 @@ size_t FlatePredictorScanlineDecoder::CopyAndAdvanceLine(size_t bytes_to_go) {
   return bytes_to_go - read_bytes;
 }
 
+// EmbedPDF(baidu-streaming-image-undo): file-backed streaming Flate scanline
+// decoders avoiding contiguous multi-hundred-MB compressed stream allocation.
+class FlateFileScanlineDecoder : public ScanlineDecoder {
+ public:
+  FlateFileScanlineDecoder(FlateModule::RawBlockReadFn block_reader,
+                           FX_FILESIZE src_size,
+                           int width,
+                           int height,
+                           int nComps,
+                           int bpc)
+      : ScanlineDecoder(width,
+                        height,
+                        width,
+                        height,
+                        nComps,
+                        bpc,
+                        fxge::CalculatePitch8OrDie(bpc, nComps, width)),
+        block_reader_(std::move(block_reader)),
+        src_size_(src_size),
+        in_buf_(256 * 1024),
+        scanline_(FixedSizeDataVector<uint8_t>::Zeroed(pitch_)) {}
+
+  ~FlateFileScanlineDecoder() override {
+    last_scanline_ = pdfium::span<uint8_t>();
+  }
+
+  [[nodiscard]] bool Rewind() override {
+    flate_.reset(FlateInit());
+    if (!flate_) {
+      return false;
+    }
+    src_offset_ = 0;
+    flate_->next_in = nullptr;
+    flate_->avail_in = 0;
+    return true;
+  }
+
+  pdfium::span<uint8_t> GetNextLine() override {
+    FlateOutputFromReader(flate_.get(), block_reader_, src_size_, &src_offset_,
+                          in_buf_, scanline_);
+    return scanline_;
+  }
+
+  uint32_t GetSrcOffset() override {
+    return pdfium::saturated_cast<uint32_t>(
+        src_offset_ - (flate_ ? static_cast<FX_FILESIZE>(flate_->avail_in) : 0));
+  }
+
+ protected:
+  void ReadPredictedRaw(pdfium::span<uint8_t> dst) {
+    FlateOutputFromReader(flate_.get(), block_reader_, src_size_, &src_offset_,
+                          in_buf_, dst);
+  }
+
+  std::unique_ptr<z_stream, FlateDeleter> flate_;
+  FlateModule::RawBlockReadFn block_reader_;
+  FX_FILESIZE src_size_ = 0;
+  FX_FILESIZE src_offset_ = 0;
+  DataVector<uint8_t> in_buf_;
+  FixedSizeDataVector<uint8_t> scanline_;
+};
+
+class FlateFilePredictorScanlineDecoder final : public FlateFileScanlineDecoder {
+ public:
+  FlateFilePredictorScanlineDecoder(FlateModule::RawBlockReadFn block_reader,
+                                    FX_FILESIZE src_size,
+                                    int width,
+                                    int height,
+                                    int comps,
+                                    int bpc,
+                                    PredictorType predictor,
+                                    int Colors,
+                                    int BitsPerComponent,
+                                    int Columns)
+      : FlateFileScanlineDecoder(std::move(block_reader),
+                                 src_size,
+                                 width,
+                                 height,
+                                 comps,
+                                 bpc),
+        predictor_(predictor) {
+    DCHECK(predictor_ != PredictorType::kNone);
+    if (BitsPerComponent * Colors * Columns == 0) {
+      BitsPerComponent = bpc_;
+      Colors = comps_;
+      Columns = orig_width_;
+    }
+    colors_ = Colors;
+    bits_per_component_ = BitsPerComponent;
+    columns_ = Columns;
+    predict_pitch_ =
+        fxge::CalculatePitch8OrDie(bits_per_component_, colors_, columns_);
+    last_line_ = FixedSizeDataVector<uint8_t>::Zeroed(predict_pitch_);
+    predict_buffer_ = FixedSizeDataVector<uint8_t>::Zeroed(predict_pitch_);
+    predict_raw_ = FixedSizeDataVector<uint8_t>::Zeroed(predict_pitch_ + 1);
+  }
+
+  ~FlateFilePredictorScanlineDecoder() override {
+    last_scanline_ = pdfium::span<uint8_t>();
+  }
+
+  bool Rewind() override {
+    if (!FlateFileScanlineDecoder::Rewind()) {
+      return false;
+    }
+    left_over_ = 0;
+    std::ranges::fill(last_line_.span(), 0);
+    return true;
+  }
+
+  pdfium::span<uint8_t> GetNextLine() override {
+    if (pitch_ == predict_pitch_) {
+      const uint32_t row_size =
+          fxge::CalculatePitch8OrDie(bits_per_component_, colors_, columns_);
+      const uint32_t bytes_per_pixel =
+          fxcrt::CeilDiv(bits_per_component_ * colors_, 8);
+      if (predictor_ == PredictorType::kPng) {
+        ReadPredictedRaw(predict_raw_);
+        PngPredictLine(scanline_, predict_raw_, last_line_, row_size,
+                       bytes_per_pixel);
+        fxcrt::Copy(scanline_.first(predict_pitch_), last_line_.span());
+      } else {
+        ReadPredictedRaw(scanline_);
+        TiffPredictLine(scanline_.first(predict_pitch_), bpc_, comps_,
+                        output_width_);
+      }
+      return scanline_;
+    }
+    size_t bytes_to_go = pitch_;
+    size_t read_leftover = left_over_ > bytes_to_go ? bytes_to_go : left_over_;
+    if (read_leftover) {
+      fxcrt::Copy(
+          predict_buffer_.subspan(predict_pitch_ - left_over_, read_leftover),
+          scanline_.span());
+      left_over_ -= read_leftover;
+      bytes_to_go -= read_leftover;
+    }
+    const uint32_t row_size =
+        fxge::CalculatePitch8OrDie(bits_per_component_, colors_, columns_);
+    const uint32_t bytes_per_pixel =
+        fxcrt::CeilDiv(bits_per_component_ * colors_, 8);
+    auto advance = [&]() {
+      size_t read_bytes = std::min<size_t>(predict_pitch_, bytes_to_go);
+      fxcrt::Copy(predict_buffer_.first(read_bytes),
+                  scanline_.subspan(pitch_ - bytes_to_go));
+      left_over_ += predict_pitch_ - read_bytes;
+      bytes_to_go -= read_bytes;
+    };
+    while (bytes_to_go) {
+      if (predictor_ == PredictorType::kPng) {
+        ReadPredictedRaw(predict_raw_);
+        PngPredictLine(predict_buffer_, predict_raw_, last_line_, row_size,
+                       bytes_per_pixel);
+        fxcrt::Copy(predict_buffer_.span(), last_line_.span());
+      } else {
+        ReadPredictedRaw(predict_buffer_);
+        TiffPredictLine(predict_buffer_, bits_per_component_, colors_,
+                        columns_);
+      }
+      advance();
+    }
+    return scanline_;
+  }
+
+ private:
+  const PredictorType predictor_;
+  int colors_ = 0;
+  int bits_per_component_ = 0;
+  int columns_ = 0;
+  uint32_t predict_pitch_ = 0;
+  size_t left_over_ = 0;
+  FixedSizeDataVector<uint8_t> last_line_;
+  FixedSizeDataVector<uint8_t> predict_buffer_;
+  FixedSizeDataVector<uint8_t> predict_raw_;
+};
+
 }  // namespace
 
 // EmbedPDF(sliced-load): FlateUncompressor is upstream's FlateUncompress() loop
@@ -670,6 +881,29 @@ std::unique_ptr<ScanlineDecoder> FlateModule::CreateDecoder(
   return std::make_unique<FlatePredictorScanlineDecoder>(
       src_span, width, height, nComps, bpc, predictor_type, Colors,
       BitsPerComponent, Columns);
+}
+
+// EmbedPDF(baidu-streaming-image-undo): file-backed streaming Flate decoder.
+// static
+std::unique_ptr<ScanlineDecoder> FlateModule::CreateFileDecoder(
+    RawBlockReadFn block_reader,
+    FX_FILESIZE src_size,
+    int width,
+    int height,
+    int nComps,
+    int bpc,
+    int predictor,
+    int Colors,
+    int BitsPerComponent,
+    int Columns) {
+  PredictorType predictor_type = GetPredictor(predictor);
+  if (predictor_type == PredictorType::kNone) {
+    return std::make_unique<FlateFileScanlineDecoder>(
+        std::move(block_reader), src_size, width, height, nComps, bpc);
+  }
+  return std::make_unique<FlateFilePredictorScanlineDecoder>(
+      std::move(block_reader), src_size, width, height, nComps, bpc,
+      predictor_type, Colors, BitsPerComponent, Columns);
 }
 
 // static
