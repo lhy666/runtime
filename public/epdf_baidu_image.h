@@ -81,6 +81,41 @@ EPDFBaidu_AnnotExtractVectorImageOriginalPngToOwnedBuffer(
     int* out_height,
     unsigned long* out_size);
 
+// Inspect a local PNG/JPEG file's header in O(1) memory without decoding pixels.
+// |out_mime_code| receives 1 for PNG, 2 for JPEG, or 0 if unsupported.
+FPDF_EXPORT FPDF_BOOL FPDF_CALLCONV
+EPDFBaidu_ImageSniffPath(FPDF_BYTESTRING image_utf8_path,
+                         int* out_mime_code,
+                         int* out_width,
+                         int* out_height);
+
+// Stream a local PNG/JPEG file directly into a canonical stamp drawing Form
+// XObject inside |document| backed by SelfDeletingFileStream temp files.
+// Returns the new Form XObject indirect object number, or 0 on failure.
+FPDF_EXPORT unsigned int FPDF_CALLCONV
+EPDFBaidu_DocImportImageDrawingFromPath(FPDF_DOCUMENT document,
+                                        FPDF_BYTESTRING image_utf8_path,
+                                        FPDF_BYTESTRING temp_utf8_path,
+                                        FPDF_BYTESTRING smask_temp_utf8_path,
+                                        int* out_width,
+                                        int* out_height,
+                                        char* out_sha256_hex,
+                                        unsigned long sha256_cap,
+                                        int* out_status);
+
+// Stream in-memory PNG/JPEG bytes into a canonical stamp drawing Form XObject
+// inside |document| backed by SelfDeletingFileStream temp files.
+// Returns the new Form XObject indirect object number, or 0 on failure.
+FPDF_EXPORT unsigned int FPDF_CALLCONV
+EPDFBaidu_DocImportImageDrawingToTempPath(FPDF_DOCUMENT document,
+                                          const uint8_t* image_data,
+                                          unsigned long image_size,
+                                          FPDF_BYTESTRING temp_utf8_path,
+                                          FPDF_BYTESTRING smask_temp_utf8_path,
+                                          int* out_width,
+                                          int* out_height,
+                                          int* out_status);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif  // __cplusplus

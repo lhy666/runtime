@@ -50,6 +50,8 @@
 #include "core/fxcrt/span.h"
 #include "core/fxcrt/widestring.h"
 #include "fpdfsdk/cpdfsdk_helpers.h"
+#include "fpdfsdk/epdf_baidu_file_stream.h"
+#include "fpdfsdk/epdf_baidu_image_stream.h"
 #include "fpdfsdk/epdf_baidu_json.h"
 #include "fpdfsdk/epdf_owned_buffer.h"
 
@@ -1032,6 +1034,9 @@ RetainPtr<CPDF_Stream> BuildWatermarkFormXObject(
     CPDF_Document* doc,
     const CFX_FloatRect& crop_box,
     const JsonValue& spec,
+    const RetainPtr<CPDF_Stream>& prebuilt_img_stream,
+    int prebuilt_img_w,
+    int prebuilt_img_h,
     const uint8_t* image_data,
     unsigned long image_size,
     const ByteString& baidu_json,
@@ -1070,10 +1075,14 @@ RetainPtr<CPDF_Stream> BuildWatermarkFormXObject(
   cs << "/GS0 gs\n";
 
   // Optional embedded image XObject
-  if (image_data && image_size >= 4) {
-    int img_w = 0, img_h = 0;
-    RetainPtr<CPDF_Stream> img_stream =
-        CreateImageXObject(doc, image_data, image_size, &img_w, &img_h);
+  if (prebuilt_img_stream || (image_data && image_size >= 4)) {
+    int img_w = prebuilt_img_w;
+    int img_h = prebuilt_img_h;
+    RetainPtr<CPDF_Stream> img_stream = prebuilt_img_stream;
+    if (!img_stream) {
+      img_stream =
+          CreateImageXObject(doc, image_data, image_size, &img_w, &img_h);
+    }
     if (!img_stream || img_w <= 0 || img_h <= 0) {
       return nullptr;
     }
@@ -1204,6 +1213,9 @@ RetainPtr<CPDF_Stream> BuildBackgroundFormXObject(
     CPDF_Document* doc,
     const CFX_FloatRect& crop_box,
     const JsonValue& spec,
+    const RetainPtr<CPDF_Stream>& prebuilt_img_stream,
+    int prebuilt_img_w,
+    int prebuilt_img_h,
     const uint8_t* image_data,
     unsigned long image_size,
     const ByteString& baidu_json) {
@@ -1213,10 +1225,14 @@ RetainPtr<CPDF_Stream> BuildBackgroundFormXObject(
       pdfium::MakeRetain<CPDF_Dictionary>(doc->GetByteStringPool());
   std::ostringstream cs;
 
-  if (image_data && image_size >= 4) {
-    int img_w = 0, img_h = 0;
-    RetainPtr<CPDF_Stream> img_stream =
-        CreateImageXObject(doc, image_data, image_size, &img_w, &img_h);
+  if (prebuilt_img_stream || (image_data && image_size >= 4)) {
+    int img_w = prebuilt_img_w;
+    int img_h = prebuilt_img_h;
+    RetainPtr<CPDF_Stream> img_stream = prebuilt_img_stream;
+    if (!img_stream) {
+      img_stream =
+          CreateImageXObject(doc, image_data, image_size, &img_w, &img_h);
+    }
     if (!img_stream || img_w <= 0 || img_h <= 0) {
       return nullptr;
     }
@@ -1505,6 +1521,236 @@ bool RewritePageWithDecoStream(CPDF_Document* doc,
   return true;
 }
 
+struct ParsedDecorationsCall {
+  JsonValue spec = JsonValue(JsonValue::Type::kNull);
+  std::string kind;
+  std::vector<int> page_indices;
+  ByteString ocg_name;
+  bool as_content = false;
+  ByteString shared_metadata;
+};
+
+bool ValidateAndParseSetDecorations(FPDF_DOCUMENT doc,
+                                    const int* page_indices,
+                                    uint32_t page_count,
+                                    FPDF_BYTESTRING spec_json,
+                                    ParsedDecorationsCall* out) {
+  if (!doc || !page_indices || page_count == 0 || !spec_json || !out) {
+    return false;
+  }
+  CPDF_Document* pdf_doc = CPDFDocumentFromFPDFDocument(doc);
+  if (!pdf_doc) {
+    return false;
+  }
+  std::optional<JsonValue> spec_opt = JsonReader::Parse(spec_json);
+  if (!spec_opt.has_value() || spec_opt->type != JsonValue::Type::kObject) {
+    return false;
+  }
+  const JsonValue& spec = *spec_opt;
+  const std::string kind =
+      NormalizeKind(spec.GetUtf8("kind").value_or(ByteString()));
+  if (kind.empty()) {
+    return false;
+  }
+  const int total_pages = pdf_doc->GetPageCount();
+  for (uint32_t i = 0; i < page_count; ++i) {
+    if (page_indices[i] < 0 || page_indices[i] >= total_pages) {
+      return false;
+    }
+  }
+  const JsonValue* pages_arr = spec.Get("pages");
+  if ((kind == "header-footer" || kind == "page-number") &&
+      (!pages_arr || pages_arr->type != JsonValue::Type::kArray ||
+       pages_arr->array.size() != page_count)) {
+    return false;
+  }
+
+  out->spec = std::move(*spec_opt);
+  out->kind = kind;
+  out->page_indices.assign(page_indices, page_indices + page_count);
+  out->ocg_name = out->spec.GetUtf8("ocgName").value_or(ByteString());
+  out->as_content = out->spec.GetBool("asContent").value_or(false);
+  if (!out->as_content) {
+    out->shared_metadata =
+        out->spec.GetUtf8("metadataJson").value_or(ByteString());
+    if (out->shared_metadata.IsEmpty()) {
+      std::ostringstream fallback;
+      fallback << "{\"kind\":";
+      AppendJsonString(fallback, kind.c_str());
+      fallback << "}";
+      out->shared_metadata = ByteString(fallback.str().c_str());
+    }
+  }
+  return true;
+}
+
+void CleanupUnreferencedPrebuiltImage(CPDF_Document* pdf_doc,
+                                      RetainPtr<CPDF_Stream> img_stream) {
+  if (!pdf_doc || !img_stream) {
+    return;
+  }
+  const uint32_t img_obj_num = img_stream->GetObjNum();
+  uint32_t smask_obj_num = 0;
+  if (RetainPtr<const CPDF_Dictionary> dict = img_stream->GetDict()) {
+    if (RetainPtr<const CPDF_Reference> smask_ref =
+            ToReference(dict->GetObjectFor("SMask"))) {
+      smask_obj_num = smask_ref->GetRefObjNum();
+    }
+  }
+  img_stream.Reset();
+  if (smask_obj_num != 0) {
+    pdf_doc->DeleteIndirectObject(smask_obj_num);
+  }
+  if (img_obj_num != 0) {
+    pdf_doc->DeleteIndirectObject(img_obj_num);
+  }
+}
+
+bool ApplyDecorationsWithImageStream(
+    FPDF_DOCUMENT doc,
+    const ParsedDecorationsCall& parsed,
+    const uint8_t* image_data,
+    unsigned long image_size,
+    const RetainPtr<CPDF_Stream>& prebuilt_img_stream,
+    int prebuilt_img_w,
+    int prebuilt_img_h) {
+  CPDF_Document* pdf_doc = CPDFDocumentFromFPDFDocument(doc);
+  if (!pdf_doc) {
+    return false;
+  }
+  CPDF_DocumentViewScope view_scope(pdf_doc);
+
+  uint32_t ocg_obj_num = 0;
+  if (!parsed.ocg_name.IsEmpty()) {
+    if (!EPDFBaidu_OCGEnsure(doc, parsed.ocg_name.c_str(), true, &ocg_obj_num)) {
+      return false;
+    }
+  }
+
+  // Cache shared Form XObjects by CropBox key for Watermark and Background!
+  std::map<std::string, RetainPtr<CPDF_Stream>> shared_forms;
+  const JsonValue* pages_arr = parsed.spec.Get("pages");
+
+  for (size_t i = 0; i < parsed.page_indices.size(); ++i) {
+    const int page_index = parsed.page_indices[i];
+    RetainPtr<CPDF_Dictionary> page_dict =
+        pdf_doc->GetMutablePageDictionary(page_index);
+    if (!page_dict) {
+      return false;
+    }
+    const CFX_FloatRect crop_box = ResolvePageCropBox(page_dict.Get());
+    RetainPtr<CPDF_Dictionary> own_res =
+        MaterializeDirectPageResources(pdf_doc, page_dict.Get());
+    RetainPtr<CPDF_Dictionary> xobj_dict = own_res->GetOrCreateDictFor("XObject");
+
+    // 1. Strip any previous decorations of this |kind|.
+    const std::string raw_content = ReadPageContentsBytes(page_dict.Get());
+    std::vector<ContentRange> all_ranges;
+    std::set<std::string> seen_xobjs;
+    if (!parsed.as_content) {
+      ScanPageDecorationBlocks(pdf_doc, raw_content, xobj_dict.Get(),
+                               &all_ranges, &seen_xobjs);
+    }
+    std::vector<ContentRange> to_strip;
+    std::vector<std::string> candidate_xobjs;
+    for (const auto& r : all_ranges) {
+      if (r.kind == parsed.kind) {
+        to_strip.push_back(r);
+        if (!r.xobj_name.empty()) {
+          candidate_xobjs.push_back(r.xobj_name);
+        }
+      }
+    }
+    const std::string cleaned = StripRangesFromContent(raw_content, to_strip);
+    PruneUnusedXObjects(own_res.Get(), cleaned, candidate_xobjs);
+
+    // 2. Build or reuse Form XObject for this page.
+    RetainPtr<CPDF_Stream> form_stream;
+    ByteString artifact_subtype;
+    if (parsed.kind == "watermark" || parsed.kind == "background") {
+      artifact_subtype =
+          parsed.kind == "watermark" ? "Watermark" : "Background";
+      const std::string key = MakeBoxCacheKey(crop_box);
+      auto it = shared_forms.find(key);
+      if (it != shared_forms.end()) {
+        form_stream = it->second;
+      } else {
+        if (parsed.kind == "watermark") {
+          CPDF_AnnotFontMap wm_font_map(
+              pdf_doc, nullptr, ByteString(),
+              /*allow_registered_fallbacks=*/true,
+              CFX_FontRegistry::kInvalidFontId, /*install_dr_entry=*/false,
+              CPDF_AnnotFontMap::Owner::kAnnotation);
+          form_stream = BuildWatermarkFormXObject(
+              pdf_doc, crop_box, parsed.spec, prebuilt_img_stream,
+              prebuilt_img_w, prebuilt_img_h, image_data, image_size,
+              parsed.shared_metadata, &wm_font_map);
+        } else {
+          form_stream = BuildBackgroundFormXObject(
+              pdf_doc, crop_box, parsed.spec, prebuilt_img_stream,
+              prebuilt_img_w, prebuilt_img_h, image_data, image_size,
+              parsed.shared_metadata);
+        }
+        if (!form_stream) {
+          return false;
+        }
+        shared_forms.emplace(key, form_stream);
+      }
+    } else {
+      const JsonValue& entry = pages_arr->array[i];
+      ByteString entry_meta =
+          entry.GetUtf8("metadataJson").value_or(parsed.shared_metadata);
+      artifact_subtype =
+          parsed.kind == "page-number"
+              ? (entry.GetUtf8("band").value_or(ByteString("footer")) ==
+                         "header"
+                     ? "Header"
+                     : "Footer")
+              : "HeaderFooter";
+      ByteString adbe_sub = "HeaderFooter";
+      CPDF_AnnotFontMap page_font_map(
+          pdf_doc, nullptr, ByteString(), /*allow_registered_fallbacks=*/true,
+          CFX_FontRegistry::kInvalidFontId, /*install_dr_entry=*/false,
+          CPDF_AnnotFontMap::Owner::kAnnotation);
+      form_stream = BuildBandTextFormXObject(pdf_doc, crop_box, parsed.spec,
+                                             entry, entry_meta, &page_font_map,
+                                             adbe_sub);
+      if (!form_stream) {
+        return false;
+      }
+    }
+
+    // 3. Attach Form XObject to page /Resources /XObject and emit /Artifact block.
+    ByteString xname = NextUniqueResourceKey(
+        xobj_dict.Get(), parsed.as_content ? "FmImg" : "FmDeco");
+    xobj_dict->SetNewFor<CPDF_Reference>(xname, pdf_doc,
+                                         form_stream->GetObjNum());
+    ByteString oc_key =
+        parsed.as_content
+            ? ByteString()
+            : EnsurePageOcgResource(pdf_doc, own_res.Get(), ocg_obj_num);
+
+    std::ostringstream deco_chunk;
+    if (parsed.as_content) {
+      deco_chunk << "q /" << xname.c_str() << " Do Q\n";
+    } else {
+      deco_chunk << MakeOcgWrapStart(oc_key);
+      deco_chunk << "/Artifact << /Type /Pagination /Subtype /"
+                 << artifact_subtype.c_str() << " >> BDC\nq /" << xname.c_str()
+                 << " Do Q\nEMC\n";
+      deco_chunk << MakeOcgWrapEnd(oc_key);
+    }
+
+    if (!RewritePageWithDecoStream(
+            pdf_doc, page_dict.Get(), cleaned, deco_chunk.str(),
+            /*prepend_chunk=*/parsed.kind == "background" &&
+                !parsed.as_content)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 }  // namespace
 
 FPDF_EXPORT void* FPDF_CALLCONV
@@ -1755,171 +2001,123 @@ EPDFBaidu_PageSetDecorations(FPDF_DOCUMENT doc,
                              FPDF_BYTESTRING spec_json,
                              const uint8_t* image_data,
                              unsigned long image_size) {
+  ParsedDecorationsCall parsed;
+  if (!ValidateAndParseSetDecorations(doc, page_indices, page_count, spec_json,
+                                      &parsed)) {
+    return false;
+  }
+  return ApplyDecorationsWithImageStream(doc, parsed, image_data, image_size,
+                                         nullptr, 0, 0);
+}
+
+FPDF_EXPORT FPDF_BOOL FPDF_CALLCONV
+EPDFBaidu_PageSetDecorationsFromPath(FPDF_DOCUMENT doc,
+                                     const int* page_indices,
+                                     uint32_t page_count,
+                                     FPDF_BYTESTRING spec_json,
+                                     FPDF_BYTESTRING image_utf8_path,
+                                     FPDF_BYTESTRING temp_utf8_path,
+                                     FPDF_BYTESTRING smask_temp_utf8_path,
+                                     char* out_sha256_hex,
+                                     unsigned long sha256_cap,
+                                     int* out_status) {
+  if (out_status) {
+    *out_status = epdf_baidu::kPathStatusIoFailed;
+  }
+  if (out_sha256_hex && sha256_cap > 0) {
+    out_sha256_hex[0] = '\0';
+  }
   CPDF_Document* pdf_doc = CPDFDocumentFromFPDFDocument(doc);
-  if (!pdf_doc || !page_indices || page_count == 0 || !spec_json) {
+  if (!pdf_doc || !image_utf8_path || !image_utf8_path[0] || !temp_utf8_path ||
+      !temp_utf8_path[0]) {
     return false;
   }
-  CPDF_DocumentViewScope view_scope(pdf_doc);
-  std::optional<JsonValue> spec_opt = JsonReader::Parse(spec_json);
-  if (!spec_opt.has_value() || spec_opt->type != JsonValue::Type::kObject) {
-    return false;
-  }
-  const JsonValue& spec = *spec_opt;
-  const std::string kind =
-      NormalizeKind(spec.GetUtf8("kind").value_or(ByteString()));
-  if (kind.empty()) {
-    return false;
-  }
-
-  const int total_pages = pdf_doc->GetPageCount();
-  for (uint32_t i = 0; i < page_count; ++i) {
-    if (page_indices[i] < 0 || page_indices[i] >= total_pages) {
-      return false;
+  ParsedDecorationsCall parsed;
+  if (!ValidateAndParseSetDecorations(doc, page_indices, page_count, spec_json,
+                                      &parsed) ||
+      (parsed.kind != "watermark" && parsed.kind != "background")) {
+    if (out_status) {
+      *out_status = epdf_baidu::kPathStatusCodecFailed;
     }
-  }
-
-  const ByteString ocg_name = spec.GetUtf8("ocgName").value_or(ByteString());
-  uint32_t ocg_obj_num = 0;
-  if (!ocg_name.IsEmpty()) {
-    if (!EPDFBaidu_OCGEnsure(doc, ocg_name.c_str(), true, &ocg_obj_num)) {
-      return false;
-    }
-  }
-
-  const bool as_content = spec.GetBool("asContent").value_or(false);
-  ByteString shared_metadata;
-  if (!as_content) {
-    shared_metadata = spec.GetUtf8("metadataJson").value_or(ByteString());
-    if (shared_metadata.IsEmpty()) {
-      std::ostringstream fallback;
-      fallback << "{\"kind\":";
-      AppendJsonString(fallback, kind.c_str());
-      fallback << "}";
-      shared_metadata = ByteString(fallback.str().c_str());
-    }
-  }
-
-  // Cache shared Form XObjects by CropBox key for Watermark and Background!
-  std::map<std::string, RetainPtr<CPDF_Stream>> shared_forms;
-
-  const JsonValue* pages_arr = spec.Get("pages");
-  if ((kind == "header-footer" || kind == "page-number") &&
-      (!pages_arr || pages_arr->type != JsonValue::Type::kArray ||
-       pages_arr->array.size() != page_count)) {
     return false;
   }
 
-  for (uint32_t i = 0; i < page_count; ++i) {
-    const int page_index = page_indices[i];
-    RetainPtr<CPDF_Dictionary> page_dict =
-        pdf_doc->GetMutablePageDictionary(page_index);
-    if (!page_dict) {
-      return false;
+  int img_w = 0;
+  int img_h = 0;
+  int stream_status = epdf_baidu::kPathStatusIoFailed;
+  RetainPtr<CPDF_Stream> img_stream = epdf_baidu::CreateImageXObjectFromPath(
+      pdf_doc, image_utf8_path, temp_utf8_path, smask_temp_utf8_path, &img_w,
+      &img_h, out_sha256_hex, sha256_cap, &stream_status);
+  if (!img_stream) {
+    if (out_status) {
+      *out_status = stream_status;
     }
-    const CFX_FloatRect crop_box = ResolvePageCropBox(page_dict.Get());
-    RetainPtr<CPDF_Dictionary> own_res =
-        MaterializeDirectPageResources(pdf_doc, page_dict.Get());
-    RetainPtr<CPDF_Dictionary> xobj_dict = own_res->GetOrCreateDictFor("XObject");
+    return false;
+  }
 
-    // 1. Strip any previous decorations of this |kind|.
-    const std::string raw_content = ReadPageContentsBytes(page_dict.Get());
-    std::vector<ContentRange> all_ranges;
-    std::set<std::string> seen_xobjs;
-    if (!as_content) {
-      ScanPageDecorationBlocks(pdf_doc, raw_content, xobj_dict.Get(),
-                               &all_ranges, &seen_xobjs);
+  if (!ApplyDecorationsWithImageStream(doc, parsed, nullptr, 0, img_stream,
+                                       img_w, img_h)) {
+    CleanupUnreferencedPrebuiltImage(pdf_doc, std::move(img_stream));
+    if (out_status) {
+      *out_status = epdf_baidu::kPathStatusCodecFailed;
     }
-    std::vector<ContentRange> to_strip;
-    std::vector<std::string> candidate_xobjs;
-    for (const auto& r : all_ranges) {
-      if (r.kind == kind) {
-        to_strip.push_back(r);
-        if (!r.xobj_name.empty()) {
-          candidate_xobjs.push_back(r.xobj_name);
-        }
-      }
-    }
-    const std::string cleaned = StripRangesFromContent(raw_content, to_strip);
-    PruneUnusedXObjects(own_res.Get(), cleaned, candidate_xobjs);
+    return false;
+  }
+  if (out_status) {
+    *out_status = epdf_baidu::kPathStatusSuccess;
+  }
+  return true;
+}
 
-    // 2. Build or reuse Form XObject for this page.
-    RetainPtr<CPDF_Stream> form_stream;
-    ByteString artifact_subtype;
-    if (kind == "watermark" || kind == "background") {
-      artifact_subtype = kind == "watermark" ? "Watermark" : "Background";
-      const std::string key = MakeBoxCacheKey(crop_box);
-      auto it = shared_forms.find(key);
-      if (it != shared_forms.end()) {
-        form_stream = it->second;
-      } else {
-        if (kind == "watermark") {
-          CPDF_AnnotFontMap wm_font_map(
-              pdf_doc, nullptr, ByteString(),
-              /*allow_registered_fallbacks=*/true,
-              CFX_FontRegistry::kInvalidFontId, /*install_dr_entry=*/false,
-              CPDF_AnnotFontMap::Owner::kAnnotation);
-          form_stream = BuildWatermarkFormXObject(
-              pdf_doc, crop_box, spec, image_data, image_size, shared_metadata,
-              &wm_font_map);
-        } else {
-          form_stream = BuildBackgroundFormXObject(pdf_doc, crop_box, spec,
-                                                   image_data, image_size,
-                                                   shared_metadata);
-        }
-        if (!form_stream) {
-          return false;
-        }
-        shared_forms.emplace(key, form_stream);
-      }
-    } else {
-      const JsonValue& entry = pages_arr->array[i];
-      ByteString entry_meta =
-          entry.GetUtf8("metadataJson").value_or(shared_metadata);
-      artifact_subtype =
-          kind == "page-number"
-              ? (entry.GetUtf8("band").value_or(ByteString("footer")) ==
-                         "header"
-                     ? "Header"
-                     : "Footer")
-              : "HeaderFooter";
-      ByteString adbe_sub = "HeaderFooter";
-      CPDF_AnnotFontMap page_font_map(
-          pdf_doc, nullptr, ByteString(), /*allow_registered_fallbacks=*/true,
-          CFX_FontRegistry::kInvalidFontId, /*install_dr_entry=*/false,
-          CPDF_AnnotFontMap::Owner::kAnnotation);
-      form_stream = BuildBandTextFormXObject(pdf_doc, crop_box, spec, entry,
-                                             entry_meta, &page_font_map,
-                                             adbe_sub);
-      if (!form_stream) {
-        return false;
-      }
-    }
+FPDF_EXPORT FPDF_BOOL FPDF_CALLCONV
+EPDFBaidu_PageSetDecorationsToTempPath(FPDF_DOCUMENT doc,
+                                       const int* page_indices,
+                                       uint32_t page_count,
+                                       FPDF_BYTESTRING spec_json,
+                                       const uint8_t* image_data,
+                                       unsigned long image_size,
+                                       FPDF_BYTESTRING temp_utf8_path,
+                                       FPDF_BYTESTRING smask_temp_utf8_path,
+                                       int* out_status) {
+  if (out_status) {
+    *out_status = epdf_baidu::kPathStatusCodecFailed;
+  }
+  CPDF_Document* pdf_doc = CPDFDocumentFromFPDFDocument(doc);
+  if (!pdf_doc || !image_data || image_size < 4 || !temp_utf8_path ||
+      !temp_utf8_path[0]) {
+    return false;
+  }
+  ParsedDecorationsCall parsed;
+  if (!ValidateAndParseSetDecorations(doc, page_indices, page_count, spec_json,
+                                      &parsed) ||
+      (parsed.kind != "watermark" && parsed.kind != "background")) {
+    return false;
+  }
 
-    // 3. Attach Form XObject to page /Resources /XObject and emit /Artifact block.
-    ByteString xname =
-        NextUniqueResourceKey(xobj_dict.Get(), as_content ? "FmImg" : "FmDeco");
-    xobj_dict->SetNewFor<CPDF_Reference>(xname, pdf_doc,
-                                         form_stream->GetObjNum());
-    ByteString oc_key =
-        as_content ? ByteString()
-                   : EnsurePageOcgResource(pdf_doc, own_res.Get(), ocg_obj_num);
-
-    std::ostringstream deco_chunk;
-    if (as_content) {
-      deco_chunk << "q /" << xname.c_str() << " Do Q\n";
-    } else {
-      deco_chunk << MakeOcgWrapStart(oc_key);
-      deco_chunk << "/Artifact << /Type /Pagination /Subtype /"
-                 << artifact_subtype.c_str() << " >> BDC\nq /" << xname.c_str()
-                 << " Do Q\nEMC\n";
-      deco_chunk << MakeOcgWrapEnd(oc_key);
+  int img_w = 0;
+  int img_h = 0;
+  int stream_status = epdf_baidu::kPathStatusCodecFailed;
+  RetainPtr<CPDF_Stream> img_stream =
+      epdf_baidu::CreateImageXObjectFromMemoryToTemp(
+          pdf_doc, image_data, image_size, temp_utf8_path,
+          smask_temp_utf8_path, &img_w, &img_h, &stream_status);
+  if (!img_stream) {
+    if (out_status) {
+      *out_status = stream_status;
     }
+    return false;
+  }
 
-    if (!RewritePageWithDecoStream(
-            pdf_doc, page_dict.Get(), cleaned, deco_chunk.str(),
-            /*prepend_chunk=*/kind == "background" && !as_content)) {
-      return false;
+  if (!ApplyDecorationsWithImageStream(doc, parsed, nullptr, 0, img_stream,
+                                       img_w, img_h)) {
+    CleanupUnreferencedPrebuiltImage(pdf_doc, std::move(img_stream));
+    if (out_status) {
+      *out_status = epdf_baidu::kPathStatusCodecFailed;
     }
+    return false;
+  }
+  if (out_status) {
+    *out_status = epdf_baidu::kPathStatusSuccess;
   }
   return true;
 }

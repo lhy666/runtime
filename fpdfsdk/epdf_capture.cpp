@@ -4,6 +4,7 @@
 #include "public/epdf_capture.h"
 
 #include <algorithm>
+#include <array>
 #include <deque>
 #include <map>
 #include <optional>
@@ -12,6 +13,9 @@
 #include <utility>
 #include <vector>
 
+// EmbedPDF(baidu-streaming-image-undo): streaming SHA-256 canonical dict digest
+// and file-stream layer reference captures.
+#include "core/fdrm/fx_crypt_sha.h"
 #include "core/fpdfapi/edit/cpdf_stringarchivestream.h"
 #include "core/fpdfapi/parser/cpdf_array.h"
 #include "core/fpdfapi/parser/cpdf_base_document.h"
@@ -36,11 +40,13 @@
 #include "core/fxcrt/span.h"
 #include "core/fxcrt/widestring.h"
 #include "fpdfsdk/cpdfsdk_helpers.h"
+#include "fpdfsdk/epdf_baidu_file_stream.h"
 #include "fpdfsdk/epdf_form_helpers.h"
 #include "fpdfsdk/epdf_named_pages_helpers.h"
 #include "fpdfsdk/epdf_object_helpers.h"
 #include "fpdfsdk/epdf_outline_helpers.h"
 #include "fpdfsdk/epdf_owned_buffer.h"
+#include "public/epdf_baidu_ppo.h"
 
 namespace {
 
@@ -198,6 +204,33 @@ void InsertReference(CPDF_Document* doc,
 // nothing (the canonical bytes a guard compares).
 enum class StreamBytes { kAsStored, kAsRead };
 
+// EmbedPDF(baidu-streaming-image-undo): streaming IFX_ArchiveStream hashing
+// canonical dict bytes directly into SHA-256 without intermediate buffers.
+class Sha256ArchiveStream final : public IFX_ArchiveStream {
+ public:
+  Sha256ArchiveStream() { CryptSha256Start(&ctx_); }
+
+  bool WriteBlock(pdfium::span<const uint8_t> buffer) override {
+    if (!buffer.empty()) {
+      CryptSha256Update(&ctx_, buffer);
+      offset_ += pdfium::checked_cast<FX_FILESIZE>(buffer.size());
+    }
+    return true;
+  }
+
+  FX_FILESIZE CurrentOffset() const override { return offset_; }
+
+  std::array<uint8_t, 32> Finish() {
+    std::array<uint8_t, 32> digest = {};
+    CryptSha256Finish(&ctx_, digest);
+    return digest;
+  }
+
+ private:
+  CryptSha2Context ctx_;
+  FX_FILESIZE offset_ = 0;
+};
+
 // Collects the layer's versions of what a capture's roots reach, and writes
 // the capture.
 class CaptureWriter {
@@ -234,19 +267,44 @@ class CaptureWriter {
   }
 
   // The header, |manifest|, then every captured object in number order.
+  // The header, |manifest|, then every captured object in number order.
+  bool WriteToArchive(IFX_ArchiveStream* archive,
+                      const CPDF_Dictionary* manifest) const {
+    // EmbedPDF(baidu-streaming-image-undo): attach /LayerFileStreams for
+    // file-backed streams retained directly in the layer instead of serializing
+    // multi-megabyte stream bodies into undo buffers.
+    RetainPtr<const CPDF_Dictionary> effective_manifest =
+        pdfium::WrapRetain(manifest);
+    RetainPtr<CPDF_Dictionary> cloned_manifest;
+    if (!referenced_file_streams_.empty()) {
+      cloned_manifest = ToDictionary(manifest->Clone());
+      RetainPtr<CPDF_Array> file_refs =
+          cloned_manifest->SetNewFor<CPDF_Array>("LayerFileStreams");
+      for (const auto& [objnum, len] : referenced_file_streams_) {
+        auto entry = file_refs->AppendNew<CPDF_Dictionary>();
+        entry->SetNewFor<CPDF_Number>("Obj", pdfium::checked_cast<int>(objnum));
+        entry->SetFor("Length",
+                      epdf_baidu::MakeSizeNumber(static_cast<uint64_t>(len)));
+      }
+      effective_manifest = cloned_manifest;
+    }
+    bool ok = archive->WriteString(kHeader) &&
+              effective_manifest->WriteTo(archive, nullptr) &&
+              archive->WriteString("\n");
+    for (const auto& [objnum, object] : objects_) {
+      ok = ok && archive->WriteDWord(objnum) && archive->WriteString(" ") &&
+           archive->WriteDWord(object->GetGenNum()) &&
+           archive->WriteString(" obj\n") &&
+           WriteBody(archive, object.Get(), stream_bytes_) &&
+           archive->WriteString("\nendobj\n");
+    }
+    return ok;
+  }
+
   DataVector<uint8_t> Write(const CPDF_Dictionary* manifest) const {
     fxcrt::ostringstream text;
     CPDF_StringArchiveStream archive(&text);
-    bool ok = archive.WriteString(kHeader) &&
-              manifest->WriteTo(&archive, nullptr) && archive.WriteString("\n");
-    for (const auto& [objnum, object] : objects_) {
-      ok = ok && archive.WriteDWord(objnum) && archive.WriteString(" ") &&
-           archive.WriteDWord(object->GetGenNum()) &&
-           archive.WriteString(" obj\n") &&
-           WriteBody(&archive, object.Get(), stream_bytes_) &&
-           archive.WriteString("\nendobj\n");
-    }
-    if (!ok) {
+    if (!WriteToArchive(&archive, manifest)) {
       return {};
     }
     const auto bytes = text.str();
@@ -303,8 +361,22 @@ class CaptureWriter {
           (IsBoundaryObject(object.Get()) && !pages_.contains(objnum))) {
         continue;
       }
+      // EmbedPDF(baidu-streaming-image-undo): record self-contained layer
+      // file-backed streams by object number + length when enabled, while
+      // still traversing references (such as /SMask).
       if (RetainPtr<CPDF_Object> version = layer_->FindLayerVersion(objnum)) {
-        objects_[objnum] = std::move(version);
+        const CPDF_Stream* stream = version->AsStream();
+        RetainPtr<IFX_SeekableReadStream> backing_view =
+            stream ? stream->BackingView() : nullptr;
+        if (stream_bytes_ == StreamBytes::kAsStored &&
+            layer_->RetainFileStreamReferences() && stream &&
+            stream->IsFileBased() && backing_view &&
+            backing_view->IsSelfContained()) {
+          referenced_file_streams_[objnum] =
+              pdfium::checked_cast<int64_t>(stream->GetRawSize());
+        } else {
+          objects_[objnum] = std::move(version);
+        }
       }
       if (outline_items_.contains(objnum)) {
         CollectItemReferences(object->AsDictionary());
@@ -340,6 +412,40 @@ class CaptureWriter {
       return object->WriteTo(archive, nullptr);
     }
     RetainPtr<CPDF_Dictionary> dict = ToDictionary(stream->GetDict()->Clone());
+    // EmbedPDF(baidu-streaming-image-undo): canonical digest computation hashes
+    // stream dictionary + raw stream SHA-256 (cached or 256 KiB chunked) for
+    // large file-backed encoded/passthrough streams instead of decompressing.
+    if (stream_bytes == StreamBytes::kAsRead && stream->IsFileBased() &&
+        stream->GetRawSize() > CPDF_Stream::kLazyFileStreamThreshold &&
+        (stream->HasFilter() || stream->passthrough_unfiltered())) {
+      std::array<uint8_t, 32> raw_sha256 = {};
+      RetainPtr<IFX_SeekableReadStream> view = stream->BackingView();
+      if (!view || !view->TryGetKnownSha256(&raw_sha256)) {
+        CryptSha2Context sha_ctx;
+        CryptSha256Start(&sha_ctx);
+        const FX_FILESIZE raw_size =
+            pdfium::checked_cast<FX_FILESIZE>(stream->GetRawSize());
+        DataVector<uint8_t> chunk(
+            std::min<size_t>(epdf_baidu::kPathExtractChunkBytes,
+                             static_cast<size_t>(raw_size)));
+        for (FX_FILESIZE offset = 0; offset < raw_size;) {
+          const size_t step = static_cast<size_t>(std::min<FX_FILESIZE>(
+              raw_size - offset, static_cast<FX_FILESIZE>(chunk.size())));
+          auto dst = pdfium::span(chunk).first(step);
+          if (!stream->ReadRawBlock(dst, offset)) {
+            return false;
+          }
+          CryptSha256Update(&sha_ctx, dst);
+          offset += static_cast<FX_FILESIZE>(step);
+        }
+        CryptSha256Finish(&sha_ctx, raw_sha256);
+      }
+      dict->SetFor("Length", epdf_baidu::MakeSizeNumber(stream->GetRawSize()));
+      return dict->WriteTo(archive, nullptr) &&
+             archive->WriteString("stream\r\n%EPDF-FILE-RAW-SHA256:") &&
+             archive->WriteString(HexOf(raw_sha256).AsStringView()) &&
+             archive->WriteString("\r\nendstream");
+    }
     DataVector<uint8_t> raw;
     if (stream_bytes == StreamBytes::kAsRead) {
       auto read =
@@ -369,6 +475,7 @@ class CaptureWriter {
   std::set<uint32_t> visited_;
   std::deque<uint32_t> pending_;
   std::map<uint32_t, RetainPtr<CPDF_Object>> objects_;
+  std::map<uint32_t, int64_t> referenced_file_streams_;
 };
 
 // A capture read back: its manifest and its objects, by number.
@@ -397,6 +504,36 @@ std::optional<Capture> ReadCapture(CPDF_LayerDocument* layer,
   if (!capture.manifest || capture.manifest->GetNameFor("Kind") != kind ||
       !IsOfFile(capture.manifest.Get(), layer)) {
     return std::nullopt;
+  }
+  // EmbedPDF(baidu-streaming-image-undo): verify referenced layer file streams
+  // are enabled, exist in this layer, and match exact raw byte lengths.
+  if (capture.manifest->KeyExist("LayerFileStreams")) {
+    if (!layer->RetainFileStreamReferences()) {
+      return std::nullopt;
+    }
+    RetainPtr<const CPDF_Array> file_refs =
+        capture.manifest->GetArrayFor("LayerFileStreams");
+    if (!file_refs) {
+      return std::nullopt;
+    }
+    for (size_t i = 0; i < file_refs->size(); ++i) {
+      RetainPtr<const CPDF_Dictionary> entry = file_refs->GetDictAt(i);
+      const int obj = entry ? entry->GetIntegerFor("Obj", 0) : 0;
+      const int64_t len = entry ? entry->GetInteger64For("Length", -1) : -1;
+      if (obj <= 0 || static_cast<uint32_t>(obj) > layer->GetLastObjNum() ||
+          len < 0) {
+        return std::nullopt;
+      }
+      RetainPtr<const CPDF_Stream> live =
+          ToStream(layer->FindLayerVersion(static_cast<uint32_t>(obj)));
+      RetainPtr<IFX_SeekableReadStream> backing_view =
+          live ? live->BackingView() : nullptr;
+      if (!live || !live->IsFileBased() || !backing_view ||
+          !backing_view->IsSelfContained() ||
+          static_cast<int64_t>(live->GetRawSize()) != len) {
+        return std::nullopt;
+      }
+    }
   }
   // EmbedPDF(baidu-ppo-detached): allow single-page ("Page") or multi-page
   // ("Pages") captures past the boundary-object guard.
@@ -1493,6 +1630,71 @@ EPDFBaidu_PagesImportRaw(FPDF_DOCUMENT document,
       return 0;
     }
   }
+  return 1;
+}
+
+// EmbedPDF(baidu-streaming-image-undo): toggle retaining file stream references
+// and compute canonical dict SHA-256 without decompressing large image streams.
+FPDF_EXPORT FPDF_BOOL FPDF_CALLCONV
+EPDFBaidu_LayerSetRetainFileStreamReferences(FPDF_DOCUMENT document,
+                                             FPDF_BOOL enable) {
+  CPDF_LayerDocument* layer = LayerOf(document);
+  if (!layer) {
+    return 0;
+  }
+  layer->SetRetainFileStreamReferences(enable != 0);
+  return 1;
+}
+
+FPDF_EXPORT FPDF_BOOL FPDF_CALLCONV
+EPDFBaidu_DocDigestDictCanonicalSha256(FPDF_DOCUMENT document,
+                                       uint32_t objnum,
+                                       FPDF_BYTESTRING deep_keys,
+                                       FPDF_BYTESTRING skip_keys,
+                                       FPDF_BYTESTRING suffix_utf8,
+                                       char* out_sha256_hex,
+                                       unsigned long sha256_cap) {
+  if (out_sha256_hex && sha256_cap > 0) {
+    out_sha256_hex[0] = '\0';
+  }
+  CPDF_LayerDocument* layer = LayerOf(document);
+  if (!layer || !objnum || !out_sha256_hex || sha256_cap < 65) {
+    return 0;
+  }
+  CPDF_DocumentViewScope view(layer);
+  RetainPtr<const CPDF_Dictionary> dict =
+      ToDictionary(layer->GetOrParseIndirectObject(objnum));
+  if (!dict) {
+    return 0;
+  }
+  auto manifest = pdfium::MakeRetain<CPDF_Dictionary>();
+  manifest->SetNewFor<CPDF_Name>("Kind", "Dict");
+  manifest->SetNewFor<CPDF_Number>("Obj", pdfium::checked_cast<int>(objnum));
+  RetainPtr<CPDF_Dictionary> value = ToDictionary(dict->Clone());
+  for (const ByteString& key :
+       fxcrt::Split(ByteString(skip_keys ? skip_keys : ""), ' ')) {
+    if (!key.IsEmpty()) {
+      value->RemoveFor(key.AsStringView());
+    }
+  }
+  manifest->SetFor("Value", value);
+  CaptureWriter writer(layer, StreamBytes::kAsRead);
+  for (const ByteString& key :
+       fxcrt::Split(ByteString(deep_keys ? deep_keys : ""), ' ')) {
+    if (!key.IsEmpty()) {
+      writer.AddReachOf(value->GetObjectFor(key.AsStringView()).Get());
+    }
+  }
+  Sha256ArchiveStream sha_archive;
+  if (!writer.WriteToArchive(&sha_archive, manifest.Get())) {
+    return 0;
+  }
+  if (suffix_utf8 && suffix_utf8[0] != '\0') {
+    if (!sha_archive.WriteString(ByteStringView(suffix_utf8))) {
+      return 0;
+    }
+  }
+  epdf_baidu::WriteSha256Hex(sha_archive.Finish(), out_sha256_hex, sha256_cap);
   return 1;
 }
 

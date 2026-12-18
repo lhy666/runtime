@@ -44,10 +44,7 @@
 #include "core/fxcrt/unowned_ptr.h"
 #include "core/fxcrt/widestring.h"
 #include "fpdfsdk/cpdfsdk_helpers.h"
-
-#if !BUILDFLAG(IS_WIN)
-#include <unistd.h>
-#endif
+#include "fpdfsdk/epdf_baidu_file_stream.h"
 
 // EmbedPDF(baidu-large-attachment-64bit): use the desktop digest providers.
 #if BUILDFLAG(IS_MAC)
@@ -62,6 +59,20 @@
 #endif
 
 namespace {
+
+using epdf_baidu::CloseOutputStream;
+using epdf_baidu::kPathExtractChunkBytes;
+using epdf_baidu::kPathIngestChunkBytes;
+using epdf_baidu::kPathStatusCodecFailed;
+using epdf_baidu::kPathStatusIoFailed;
+using epdf_baidu::kPathStatusLimitExceeded;
+using epdf_baidu::kPathStatusNoFileStream;
+using epdf_baidu::kPathStatusSuccess;
+using epdf_baidu::MakeSizeNumber;
+using epdf_baidu::OpenBinaryFile;
+using epdf_baidu::SelfDeletingFileStream;
+using epdf_baidu::UnlinkUtf8File;
+using epdf_baidu::WriteSha256Hex;
 
 enum class StreamReadMode {
   kUnfiltered,
@@ -91,18 +102,8 @@ StreamReadMode ClassifyReadMode(const CPDF_Stream* stream) {
   return StreamReadMode::kSingleFlate;
 }
 
-// EmbedPDF(baidu-large-attachment-64bit): path-streaming helpers, adaptive Flate
-// sampling, slab-backed writer, and RAII self-deleting temp file stream.
-constexpr int kPathStatusSuccess = 0;
-constexpr int kPathStatusNoFileStream = 1;
-constexpr int kPathStatusCodecFailed = 2;
-constexpr int kPathStatusLimitExceeded = 3;
-constexpr int kPathStatusIoFailed = 4;
-
 constexpr size_t kWriterSlabBytes = 256 * 1024;
 constexpr size_t kAdaptiveSampleBytes = 256 * 1024;
-constexpr size_t kPathIngestChunkBytes = 1024 * 1024;
-constexpr size_t kPathExtractChunkBytes = 256 * 1024;
 
 // EmbedPDF(baidu-large-attachment-64bit): use the same streaming digest for
 // ingest, extraction and the history guard. Only fixed-size chunks enter here.
@@ -176,45 +177,6 @@ class AttachmentSha256 {
 #endif
 };
 
-FILE* OpenBinaryFile(const char* utf8_path, const char* mode) {
-  if (!utf8_path || utf8_path[0] == '\0') {
-    return nullptr;
-  }
-#if BUILDFLAG(IS_WIN)
-  WideString wpath = WideString::FromUTF8(ByteStringView(utf8_path));
-  WideString wmode = WideString::FromUTF8(ByteStringView(mode));
-  if (wpath.IsEmpty() || wmode.IsEmpty()) {
-    return nullptr;
-  }
-  return _wfopen(wpath.c_str(), wmode.c_str());
-#else
-  return fopen(utf8_path, mode);
-#endif
-}
-
-void UnlinkUtf8File(const char* utf8_path) {
-  if (!utf8_path || utf8_path[0] == '\0') {
-    return;
-  }
-#if BUILDFLAG(IS_WIN)
-  WideString wpath = WideString::FromUTF8(ByteStringView(utf8_path));
-  if (!wpath.IsEmpty()) {
-    _wunlink(wpath.c_str());
-  }
-#else
-  unlink(utf8_path);
-#endif
-}
-
-bool CloseOutputStream(FILE* fp) {
-  if (!fp) {
-    return false;
-  }
-  const bool flush_ok = fflush(fp) == 0 && !ferror(fp);
-  const bool close_ok = fclose(fp) == 0;
-  return flush_ok && close_ok;
-}
-
 // EmbedPDF(baidu-large-attachment-64bit): clone the open file, not its path.
 // A cross-volume source or a filesystem without clones uses the copy loop.
 FILE* TryOpenAttachmentClone(FILE* source, const char* temp_path) {
@@ -235,69 +197,6 @@ FILE* TryOpenAttachmentClone(FILE* source, const char* temp_path) {
   return nullptr;
 #endif
 }
-
-void WriteSha256Hex(const std::array<uint8_t, 32>& digest,
-                    char* out_sha256_hex,
-                    unsigned long sha256_cap) {
-  if (!out_sha256_hex || sha256_cap < 65) {
-    return;
-  }
-  static constexpr char kHex[] = "0123456789abcdef";
-  auto out = UNSAFE_BUFFERS(
-      pdfium::span(out_sha256_hex, static_cast<size_t>(sha256_cap)));
-  for (size_t i = 0; i < 32; ++i) {
-    out[i * 2] = kHex[digest[i] >> 4];
-    out[i * 2 + 1] = kHex[digest[i] & 0x0f];
-  }
-  out[64] = '\0';
-}
-
-RetainPtr<CPDF_Number> MakeSizeNumber(uint64_t value) {
-  if (value <= static_cast<uint64_t>(std::numeric_limits<int>::max())) {
-    return pdfium::MakeRetain<CPDF_Number>(static_cast<int>(value));
-  }
-  // EmbedPDF(baidu-large-attachment-64bit): preserve exact 64-bit integer
-  // sizes above INT_MAX instead of degrading to 32-bit float.
-  if (value <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
-    return CPDF_Number::FromInt64(static_cast<int64_t>(value));
-  }
-  return pdfium::MakeRetain<CPDF_Number>(static_cast<float>(value));
-}
-
-// Self-contained file stream over a session-owned temporary file. Closes the
-// OS handle before unlinking so temp files are reclaimed on Windows and POSIX
-// whenever the owning CPDF_Stream / layer / aborted transaction drops.
-class SelfDeletingFileStream final : public IFX_SeekableReadStream {
- public:
-  CONSTRUCT_VIA_MAKE_RETAIN;
-
-  FX_FILESIZE GetSize() override { return stream_ ? stream_->GetSize() : 0; }
-
-  bool IsSelfContained() const override { return true; }
-
-  IFX_SeekableReadStream* GetUnderlyingStream() override { return this; }
-
-  bool ReadBlockAtOffset(pdfium::span<uint8_t> buffer,
-                         FX_FILESIZE offset) override {
-    if (buffer.empty()) {
-      return offset >= 0 && offset <= GetSize();
-    }
-    return stream_ && stream_->ReadBlockAtOffset(buffer, offset);
-  }
-
- private:
-  SelfDeletingFileStream(RetainPtr<CFX_FileAccessStream> stream,
-                         ByteString temp_path)
-      : stream_(std::move(stream)), temp_path_(std::move(temp_path)) {}
-
-  ~SelfDeletingFileStream() override {
-    stream_.Reset();
-    UnlinkUtf8File(temp_path_.c_str());
-  }
-
-  RetainPtr<CFX_FileAccessStream> stream_;
-  ByteString temp_path_;
-};
 
 RetainPtr<CPDF_Dictionary> BuildEmbeddedFileStreamDict(
     CPDF_Document* doc,

@@ -265,6 +265,8 @@ int CheckEmbedPDFCApi(void) {
   CHK(EPDFBaidu_PageListDecorationsToOwnedBuffer);
   CHK(EPDFBaidu_PageRemoveDecorations);
   CHK(EPDFBaidu_PageSetDecorations);
+  CHK(EPDFBaidu_PageSetDecorationsFromPath);
+  CHK(EPDFBaidu_PageSetDecorationsToTempPath);
 
   // epdf_baidu_edit.h
   CHK(EPDFBaidu_FontCanEncodeText);
@@ -295,13 +297,18 @@ int CheckEmbedPDFCApi(void) {
   CHK(EPDFBaidu_AnnotExtractVectorImageOriginalPngToOwnedBuffer);
   CHK(EPDFBaidu_AnnotGetVectorImageEditToOwnedBuffer);
   CHK(EPDFBaidu_AnnotResetVectorImageEdit);
+  CHK(EPDFBaidu_DocImportImageDrawingFromPath);
+  CHK(EPDFBaidu_DocImportImageDrawingToTempPath);
   CHK(EPDFBaidu_ImageObjExtractPngToOwnedBuffer);
   CHK(EPDFBaidu_ImageObjExtractRgbaToOwnedBuffer);
+  CHK(EPDFBaidu_ImageSniffPath);
 
   // epdf_baidu_ppo.h
   CHK(EPDFBaidu_CreateBlankPdfWithPage);
+  CHK(EPDFBaidu_DocDigestDictCanonicalSha256);
   CHK(EPDFBaidu_DocumentSetContentCowMode);
   CHK(EPDFBaidu_ImportPagesDetached);
+  CHK(EPDFBaidu_LayerSetRetainFileStreamReferences);
   CHK(EPDFBaidu_PageGenerateContentCow);
   CHK(EPDFBaidu_PagesExportRawToOwnedBuffer);
   CHK(EPDFBaidu_PagesImportRaw);

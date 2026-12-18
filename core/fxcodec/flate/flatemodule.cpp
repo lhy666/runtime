@@ -924,4 +924,81 @@ bool StreamingFlateInflater::ReadChunk(pdfium::span<uint8_t> out_buf,
   return true;
 }
 
+// EmbedPDF(baidu-streaming-image-undo): incremental CRC-32 and strict zlib
+// validator for streaming PNG IDAT verification.
+uint32_t ComputeCrc32(uint32_t initial_crc, pdfium::span<const uint8_t> data) {
+  if (data.empty()) {
+    return initial_crc;
+  }
+  return static_cast<uint32_t>(
+      crc32(static_cast<uLong>(initial_crc), data.data(),
+            pdfium::checked_cast<uInt>(data.size())));
+}
+
+void StreamingZlibValidator::InflateDeleter::operator()(
+    z_stream_s* context) const {
+  if (context) {
+    FlateEnd(context);
+  }
+}
+
+StreamingZlibValidator::StreamingZlibValidator() {
+  z_stream* p = FlateInit();
+  if (!p) {
+    return;
+  }
+  p->next_in = nullptr;
+  p->avail_in = 0;
+  context_.reset(p);
+  valid_ = true;
+}
+
+StreamingZlibValidator::~StreamingZlibValidator() = default;
+
+bool StreamingZlibValidator::FeedChunk(
+    pdfium::span<const uint8_t> input,
+    const std::function<bool(pdfium::span<const uint8_t>)>& visitor) {
+  if (!valid_) {
+    return false;
+  }
+  if (input.empty()) {
+    return true;
+  }
+  if (stream_ended_) {
+    return false;
+  }
+  DataVector<uint8_t> out_buf(65536);
+  context_->next_in = const_cast<uint8_t*>(input.data());
+  context_->avail_in = pdfium::checked_cast<uint32_t>(input.size());
+  while (context_->avail_in > 0 && !stream_ended_) {
+    context_->next_out = out_buf.data();
+    context_->avail_out = pdfium::checked_cast<uint32_t>(out_buf.size());
+    const int rc = inflate(context_.get(), Z_NO_FLUSH);
+    const size_t produced = out_buf.size() - context_->avail_out;
+    if (produced > 0 && visitor &&
+        !visitor(pdfium::span(out_buf).first(produced))) {
+      valid_ = false;
+      return false;
+    }
+    if (rc == Z_STREAM_END) {
+      stream_ended_ = true;
+      if (context_->avail_in > 0) {
+        valid_ = false;
+        return false;
+      }
+      break;
+    }
+    if (rc != Z_OK && rc != Z_BUF_ERROR) {
+      valid_ = false;
+      return false;
+    }
+    if (rc == Z_BUF_ERROR && context_->avail_out > 0 &&
+        context_->avail_in > 0) {
+      valid_ = false;
+      return false;
+    }
+  }
+  return true;
+}
+
 }  // namespace fxcodec

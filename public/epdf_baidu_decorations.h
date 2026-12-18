@@ -62,6 +62,36 @@ EPDFBaidu_PageSetDecorations(FPDF_DOCUMENT doc,
                              const uint8_t* image_data,
                              unsigned long image_size);
 
+// Streaming variant of EPDFBaidu_PageSetDecorations() that reads a PNG/JPEG
+// image directly from |image_utf8_path| in O(1) memory and backs the shared
+// PDF image XObject (and optional /SMask) with SelfDeletingFileStream temp
+// files at |temp_utf8_path| / |smask_temp_utf8_path|.
+FPDF_EXPORT FPDF_BOOL FPDF_CALLCONV
+EPDFBaidu_PageSetDecorationsFromPath(FPDF_DOCUMENT doc,
+                                     const int* page_indices,
+                                     uint32_t page_count,
+                                     FPDF_BYTESTRING spec_json,
+                                     FPDF_BYTESTRING image_utf8_path,
+                                     FPDF_BYTESTRING temp_utf8_path,
+                                     FPDF_BYTESTRING smask_temp_utf8_path,
+                                     char* out_sha256_hex,
+                                     unsigned long sha256_cap,
+                                     int* out_status);
+
+// Streaming variant of EPDFBaidu_PageSetDecorations() for in-memory image
+// buffers that backs the shared PDF image XObject with SelfDeletingFileStream
+// temp files at |temp_utf8_path| / |smask_temp_utf8_path|.
+FPDF_EXPORT FPDF_BOOL FPDF_CALLCONV
+EPDFBaidu_PageSetDecorationsToTempPath(FPDF_DOCUMENT doc,
+                                       const int* page_indices,
+                                       uint32_t page_count,
+                                       FPDF_BYTESTRING spec_json,
+                                       const uint8_t* image_data,
+                                       unsigned long image_size,
+                                       FPDF_BYTESTRING temp_utf8_path,
+                                       FPDF_BYTESTRING smask_temp_utf8_path,
+                                       int* out_status);
+
 // Remove native /Artifact and /PieceInfo decorations matching |kind_filter|
 // ("watermark", "header-footer", "page-number", "background", or "*") across
 // |page_indices[0..page_count-1]|, including external Acrobat/WPS marks.

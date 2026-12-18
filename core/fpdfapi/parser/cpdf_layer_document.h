@@ -111,6 +111,14 @@ class CPDF_LayerDocument final : public CPDF_Document {
   bool HasPromotedObjects() const {
     return begin() != end() || (transaction_ && !transaction_->written.empty());
   }
+  // EmbedPDF(baidu-streaming-image-undo): allow local persistent layers to
+  // reference live file-backed streams in undo captures instead of copying.
+  void SetRetainFileStreamReferences(bool retain) {
+    retain_file_stream_references_ = retain;
+  }
+  bool RetainFileStreamReferences() const {
+    return retain_file_stream_references_;
+  }
   CPDF_BaseDocument* GetBaseDocument() const { return base_.Get(); }
 
   // The delta this layer ingested at open time, or null when it was opened
@@ -240,6 +248,8 @@ class CPDF_LayerDocument final : public CPDF_Document {
   // promoted object's birth name.
   std::map<uint32_t, CPDF_PageBirths> births_;
   std::map<uint32_t, std::pair<uint32_t, uint32_t>> birth_names_;
+  // EmbedPDF(baidu-streaming-image-undo): local capture file-stream ref mode.
+  bool retain_file_stream_references_ = false;
   OpenStatus ingest_status_ = OpenStatus::kSuccess;
 };
 

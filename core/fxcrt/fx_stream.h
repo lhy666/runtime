@@ -10,6 +10,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <array>
+
 #include "core/fxcrt/bytestring.h"
 #include "core/fxcrt/fx_types.h"
 #include "core/fxcrt/retain_ptr.h"
@@ -70,6 +72,13 @@ class IFX_SeekableReadStream : virtual public Retainable,
   // promised while the caller keeps them. A CPDF_Stream shares a
   // self-contained view between clones instead of copying the bytes.
   virtual bool IsSelfContained() const { return false; }
+
+  // EmbedPDF(baidu-streaming-image-undo): optional cached SHA-256 digest of
+  // this immutable self-contained stream's raw bytes, avoiding re-hashing
+  // large image streams on canonical page/object digest checks.
+  virtual bool TryGetKnownSha256(std::array<uint8_t, 32>* out_sha256) const {
+    return false;
+  }
 };
 
 class IFX_SeekableStream : public IFX_SeekableReadStream,

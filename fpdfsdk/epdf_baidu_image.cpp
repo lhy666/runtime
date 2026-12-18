@@ -4,18 +4,24 @@
 
 #include "public/epdf_baidu_image.h"
 
+#include <stdio.h>
+
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <locale>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "constants/annotation_common.h"
+#include "core/fdrm/fx_crypt_sha.h"
 #include "core/fpdfapi/page/cpdf_annotcontext.h"
 #include "core/fpdfapi/page/cpdf_clippath.h"
 #include "core/fpdfapi/page/cpdf_colorstate.h"
@@ -37,8 +43,11 @@
 #include "core/fpdfapi/render/cpdf_imagerenderer.h"
 #include "core/fpdfapi/render/cpdf_rendercontext.h"
 #include "core/fpdfapi/render/cpdf_renderstatus.h"
+#include "core/fxcodec/flate/flatemodule.h"
+#include "core/fxcodec/jpeg/jpegmodule.h"
 #include "core/fxcrt/bytestring.h"
 #include "core/fxcrt/cfx_datetime.h"
+#include "core/fxcrt/cfx_fileaccess_stream.h"
 #include "core/fxcrt/compiler_specific.h"
 #include "core/fxcrt/data_vector.h"
 #include "core/fxcrt/fx_coordinates.h"
@@ -47,7 +56,10 @@
 #include "core/fxge/cfx_renderdevice.h"
 #include "core/fxge/dib/cfx_dibitmap.h"
 #include "fpdfsdk/cpdfsdk_helpers.h"
+#include "fpdfsdk/epdf_baidu_file_stream.h"
+#include "fpdfsdk/epdf_baidu_image_stream.h"
 #include "fpdfsdk/epdf_baidu_json.h"
+#include "png.h"
 #include "public/epdf_annot.h"
 #include "public/epdf_png.h"
 
@@ -906,4 +918,1595 @@ EPDFBaidu_AnnotExtractVectorImageOriginalPngToOwnedBuffer(
   }
   *out_size = static_cast<unsigned long>(png_size);
   return png_ptr;
+}
+
+namespace {
+
+using epdf_baidu::CloseOutputStream;
+using epdf_baidu::kImageMimeJpeg;
+using epdf_baidu::kImageMimePng;
+using epdf_baidu::kImageMimeUnsupported;
+using epdf_baidu::kPathExtractChunkBytes;
+using epdf_baidu::kPathIngestChunkBytes;
+using epdf_baidu::kPathStatusCodecFailed;
+using epdf_baidu::kPathStatusIoFailed;
+using epdf_baidu::kPathStatusSuccess;
+using epdf_baidu::MakeSizeNumber;
+using epdf_baidu::OpenBinaryFile;
+using epdf_baidu::SelfDeletingFileStream;
+using epdf_baidu::UnlinkUtf8File;
+using epdf_baidu::WriteSha256Hex;
+
+constexpr uint8_t kPngSignature[8] = {0x89, 0x50, 0x4E, 0x47,
+                                      0x0D, 0x0A, 0x1A, 0x0A};
+
+constexpr uint64_t kMaxInterlacedDecodeBytes = 1024ULL * 1024ULL * 1024ULL;
+constexpr size_t kMaxCompactJpegHeaderBytes = 512 * 1024;
+constexpr float kMaxDrawingSize = 14400.0f;
+
+uint32_t ReadBe32(pdfium::span<const uint8_t> b) {
+  return (static_cast<uint32_t>(b[0]) << 24) |
+         (static_cast<uint32_t>(b[1]) << 16) |
+         (static_cast<uint32_t>(b[2]) << 8) |
+         static_cast<uint32_t>(b[3]);
+}
+
+struct ImageByteSource {
+  FILE* fp = nullptr;
+  const uint8_t* mem = nullptr;
+  size_t mem_size = 0;
+  size_t mem_pos = 0;
+  CryptSha2Context sha256 = {};
+  bool track_sha = false;
+  bool io_error = false;
+
+  bool Reset(bool enable_sha) {
+    io_error = false;
+    track_sha = enable_sha;
+    if (track_sha) {
+      CryptSha256Start(&sha256);
+    }
+    if (fp) {
+      if (fseek(fp, 0, SEEK_SET) != 0) {
+        io_error = true;
+        return false;
+      }
+      clearerr(fp);
+      return true;
+    }
+    mem_pos = 0;
+    return true;
+  }
+
+  size_t ReadSome(pdfium::span<uint8_t> dst) {
+    if (dst.empty() || io_error) {
+      return 0;
+    }
+    size_t got = 0;
+    if (fp) {
+      got = fread(dst.data(), 1, dst.size(), fp);
+      if (got == 0 && ferror(fp)) {
+        io_error = true;
+        return 0;
+      }
+    } else {
+      const size_t avail = mem_size - mem_pos;
+      got = std::min(dst.size(), avail);
+      if (got > 0) {
+        UNSAFE_BUFFERS(std::memcpy(dst.data(), mem + mem_pos, got));
+        mem_pos += got;
+      }
+    }
+    if (got > 0 && track_sha) {
+      CryptSha256Update(&sha256, dst.first(got));
+    }
+    return got;
+  }
+
+  bool ReadExact(pdfium::span<uint8_t> dst) {
+    size_t done = 0;
+    while (done < dst.size()) {
+      const size_t got = ReadSome(dst.subspan(done));
+      if (got == 0) {
+        return false;
+      }
+      done += got;
+    }
+    return true;
+  }
+
+  bool SkipBytes(uint64_t count, DataVector<uint8_t>* scratch) {
+    uint64_t remaining = count;
+    while (remaining > 0) {
+      const size_t step = static_cast<size_t>(
+          std::min<uint64_t>(scratch->size(), remaining));
+      if (!ReadExact(pdfium::span(*scratch).first(step))) {
+        return false;
+      }
+      remaining -= step;
+    }
+    return true;
+  }
+
+  bool DrainRemainingToSha(std::array<uint8_t, 32>* out_sha256) {
+    if (!track_sha) {
+      return !io_error;
+    }
+    DataVector<uint8_t> scratch(kPathExtractChunkBytes);
+    while (true) {
+      const size_t got = ReadSome(scratch);
+      if (got == 0) {
+        break;
+      }
+    }
+    if (io_error) {
+      return false;
+    }
+    if (out_sha256) {
+      CryptSha256Finish(&sha256, *out_sha256);
+    }
+    return true;
+  }
+};
+
+struct PngIhdrInfo {
+  uint32_t width = 0;
+  uint32_t height = 0;
+  uint8_t bit_depth = 0;
+  uint8_t color_type = 0;
+  uint8_t compression = 0;
+  uint8_t filter = 0;
+  uint8_t interlace = 0;
+};
+
+bool IsValidPngBitDepth(uint8_t color_type, uint8_t bit_depth) {
+  switch (color_type) {
+    case 0:
+      return bit_depth == 1 || bit_depth == 2 || bit_depth == 4 ||
+             bit_depth == 8 || bit_depth == 16;
+    case 2:
+    case 4:
+    case 6:
+      return bit_depth == 8 || bit_depth == 16;
+    case 3:
+      return bit_depth == 1 || bit_depth == 2 || bit_depth == 4 ||
+             bit_depth == 8;
+    default:
+      return false;
+  }
+}
+
+std::optional<PngIhdrInfo> ReadAndValidatePngIhdr(ImageByteSource* src) {
+  std::array<uint8_t, 8> sig = {};
+  if (!src->ReadExact(sig) ||
+      std::memcmp(sig.data(), kPngSignature, sizeof(kPngSignature)) != 0) {
+    return std::nullopt;
+  }
+  std::array<uint8_t, 25> ihdr = {};  // 4 len + 4 type + 13 data + 4 crc
+  if (!src->ReadExact(ihdr)) {
+    return std::nullopt;
+  }
+  const uint32_t len = ReadBe32(pdfium::span(ihdr).first(4u));
+  if (len != 13 || std::memcmp(ihdr.data() + 4, "IHDR", 4) != 0) {
+    return std::nullopt;
+  }
+  const uint32_t expected_crc =
+      fxcodec::ComputeCrc32(0, pdfium::span(ihdr).subspan(4u, 17u));
+  const uint32_t stored_crc = ReadBe32(pdfium::span(ihdr).subspan(21u, 4u));
+  if (expected_crc != stored_crc) {
+    return std::nullopt;
+  }
+  PngIhdrInfo info;
+  info.width = ReadBe32(pdfium::span(ihdr).subspan(8u, 4u));
+  info.height = ReadBe32(pdfium::span(ihdr).subspan(12u, 4u));
+  info.bit_depth = ihdr[16];
+  info.color_type = ihdr[17];
+  info.compression = ihdr[18];
+  info.filter = ihdr[19];
+  info.interlace = ihdr[20];
+  if (info.width == 0 || info.height == 0 ||
+      info.width > static_cast<uint32_t>(std::numeric_limits<int>::max()) ||
+      info.height > static_cast<uint32_t>(std::numeric_limits<int>::max()) ||
+      info.compression != 0 || info.filter != 0 ||
+      (info.interlace != 0 && info.interlace != 1) ||
+      !IsValidPngBitDepth(info.color_type, info.bit_depth)) {
+    return std::nullopt;
+  }
+  return info;
+}
+
+std::optional<JpegModule::ImageInfo> LoadJpegInfoFromSource(
+    ImageByteSource* src) {
+  if (!src->Reset(false)) {
+    return std::nullopt;
+  }
+  std::vector<uint8_t> prefix(65536);
+  const size_t got = src->ReadSome(prefix);
+  if (got < 4 || prefix[0] != 0xFF || prefix[1] != 0xD8 || prefix[2] != 0xFF) {
+    return std::nullopt;
+  }
+  prefix.resize(got);
+  auto info = JpegModule::LoadInfo(prefix);
+  if (info.has_value() && info->width > 0 && info->height > 0 &&
+      info->width <= static_cast<uint32_t>(std::numeric_limits<int>::max()) &&
+      info->height <= static_cast<uint32_t>(std::numeric_limits<int>::max()) &&
+      CPDF_Image::IsValidJpegComponent(info->num_components) &&
+      CPDF_Image::IsValidJpegBitsPerComponent(info->bits_per_components)) {
+    return info;
+  }
+  if (got < 65536) {
+    return std::nullopt;
+  }
+
+  // Fallback for JPEGs with large APPn/COM metadata before SOF: extract only
+  // essential JPEG header segments (dropping large APPn/COM blocks) in O(1)
+  // memory.
+  if (!src->Reset(false)) {
+    return std::nullopt;
+  }
+  std::array<uint8_t, 2> soi = {};
+  if (!src->ReadExact(soi) || soi[0] != 0xFF || soi[1] != 0xD8) {
+    return std::nullopt;
+  }
+  std::vector<uint8_t> compact;
+  compact.reserve(8192);
+  compact.push_back(0xFF);
+  compact.push_back(0xD8);
+  DataVector<uint8_t> scratch(65536);
+
+  for (int guard = 0; guard < 4096; ++guard) {
+    uint8_t byte = 0;
+    if (!src->ReadExact(pdfium::span_from_ref(byte))) {
+      break;
+    }
+    if (byte != 0xFF) {
+      return std::nullopt;
+    }
+    uint8_t marker = 0xFF;
+    while (marker == 0xFF) {
+      if (!src->ReadExact(pdfium::span_from_ref(marker))) {
+        return std::nullopt;
+      }
+    }
+    if (marker == 0xD9) {
+      compact.push_back(0xFF);
+      compact.push_back(0xD9);
+      break;
+    }
+    if (marker == 0x00 || marker == 0x01 || marker == 0xD8 ||
+        (marker >= 0xD0 && marker <= 0xD7)) {
+      if (compact.size() + 2 > kMaxCompactJpegHeaderBytes) {
+        return std::nullopt;
+      }
+      compact.push_back(0xFF);
+      compact.push_back(marker);
+      continue;
+    }
+    std::array<uint8_t, 2> len_buf = {};
+    if (!src->ReadExact(len_buf)) {
+      return std::nullopt;
+    }
+    const uint16_t seg_len =
+        static_cast<uint16_t>((len_buf[0] << 8) | len_buf[1]);
+    if (seg_len < 2) {
+      return std::nullopt;
+    }
+    const size_t payload_len = seg_len - 2;
+    const bool skippable =
+        ((marker >= 0xE0 && marker <= 0xEF && marker != 0xEE) ||
+         marker == 0xFE);
+    if (skippable) {
+      if (!src->SkipBytes(payload_len, &scratch)) {
+        return std::nullopt;
+      }
+      continue;
+    }
+    if (compact.size() + 4 + payload_len > kMaxCompactJpegHeaderBytes) {
+      return std::nullopt;
+    }
+    const size_t old_size = compact.size();
+    compact.resize(old_size + 4 + payload_len);
+    compact[old_size] = 0xFF;
+    compact[old_size + 1] = marker;
+    compact[old_size + 2] = len_buf[0];
+    compact[old_size + 3] = len_buf[1];
+    if (payload_len > 0 &&
+        !src->ReadExact(pdfium::span(compact).subspan(old_size + 4, payload_len))) {
+      return std::nullopt;
+    }
+    if (marker == 0xDA) {  // SOS
+      break;
+    }
+  }
+
+  info = JpegModule::LoadInfo(compact);
+  if (info.has_value() && info->width > 0 && info->height > 0 &&
+      info->width <= static_cast<uint32_t>(std::numeric_limits<int>::max()) &&
+      info->height <= static_cast<uint32_t>(std::numeric_limits<int>::max()) &&
+      CPDF_Image::IsValidJpegComponent(info->num_components) &&
+      CPDF_Image::IsValidJpegBitsPerComponent(info->bits_per_components)) {
+    return info;
+  }
+  return std::nullopt;
+}
+
+RetainPtr<CPDF_Dictionary> BuildJpegImageDict(
+    CPDF_Document* doc,
+    const JpegModule::ImageInfo& info) {
+  auto dict = doc->New<CPDF_Dictionary>();
+  dict->SetNewFor<CPDF_Name>("Type", "XObject");
+  dict->SetNewFor<CPDF_Name>("Subtype", "Image");
+  dict->SetNewFor<CPDF_Number>("Width", static_cast<int>(info.width));
+  dict->SetNewFor<CPDF_Number>("Height", static_cast<int>(info.height));
+  const char* csname = "DeviceRGB";
+  if (info.num_components == 1) {
+    csname = "DeviceGray";
+  } else if (info.num_components == 4) {
+    csname = "DeviceCMYK";
+    auto pDecode = dict->SetNewFor<CPDF_Array>("Decode");
+    for (int n = 0; n < 4; n++) {
+      pDecode->AppendNew<CPDF_Number>(1);
+      pDecode->AppendNew<CPDF_Number>(0);
+    }
+  }
+  dict->SetNewFor<CPDF_Name>("ColorSpace", csname);
+  dict->SetNewFor<CPDF_Number>("BitsPerComponent", info.bits_per_components);
+  dict->SetNewFor<CPDF_Name>("Filter", "DCTDecode");
+  if (!info.color_transform) {
+    auto pParms = dict->SetNewFor<CPDF_Dictionary>("DecodeParms");
+    pParms->SetNewFor<CPDF_Number>("ColorTransform", 0);
+  }
+  return dict;
+}
+
+RetainPtr<CPDF_Stream> AttachTempFileStream(
+    CPDF_Document* doc,
+    const char* temp_utf8_path,
+    RetainPtr<CPDF_Dictionary> dict,
+    const std::array<uint8_t, 32>& raw_sha256,
+    int* out_status) {
+  RetainPtr<CFX_FileAccessStream> temp_access =
+      CFX_FileAccessStream::CreateFromFilename(temp_utf8_path);
+  if (!temp_access) {
+    UnlinkUtf8File(temp_utf8_path);
+    if (out_status) {
+      *out_status = kPathStatusIoFailed;
+    }
+    return nullptr;
+  }
+  auto backing = pdfium::MakeRetain<SelfDeletingFileStream>(
+      std::move(temp_access), ByteString(temp_utf8_path), raw_sha256);
+  return doc->NewIndirect<CPDF_Stream>(std::move(backing), std::move(dict));
+}
+
+RetainPtr<CPDF_Stream> IngestJpegToTemp(CPDF_Document* doc,
+                                        ImageByteSource* src,
+                                        const JpegModule::ImageInfo& info,
+                                        const char* temp_utf8_path,
+                                        bool want_src_sha,
+                                        std::array<uint8_t, 32>* out_src_sha,
+                                        int* out_status) {
+  if (!src->Reset(want_src_sha)) {
+    if (out_status) {
+      *out_status = kPathStatusIoFailed;
+    }
+    return nullptr;
+  }
+  FILE* temp_fp = OpenBinaryFile(temp_utf8_path, "wb");
+  if (!temp_fp) {
+    if (out_status) {
+      *out_status = kPathStatusIoFailed;
+    }
+    return nullptr;
+  }
+
+  DataVector<uint8_t> buf(kPathIngestChunkBytes);
+  CryptSha2Context raw_sha;
+  CryptSha256Start(&raw_sha);
+  uint64_t total_written = 0;
+  bool write_failed = false;
+
+  while (true) {
+    const size_t got = src->ReadSome(buf);
+    if (got > 0) {
+      auto slice = pdfium::span(buf).first(got);
+      CryptSha256Update(&raw_sha, slice);
+      if (fwrite(slice.data(), 1, slice.size(), temp_fp) != slice.size()) {
+        write_failed = true;
+        break;
+      }
+      total_written += got;
+    } else {
+      break;
+    }
+  }
+  if (src->io_error) {
+    write_failed = true;
+  }
+  if (!CloseOutputStream(temp_fp)) {
+    write_failed = true;
+  }
+  if (write_failed || total_written == 0) {
+    UnlinkUtf8File(temp_utf8_path);
+    if (out_status) {
+      *out_status = write_failed ? kPathStatusIoFailed : kPathStatusCodecFailed;
+    }
+    return nullptr;
+  }
+
+  if (want_src_sha && out_src_sha) {
+    CryptSha256Finish(&src->sha256, *out_src_sha);
+  }
+  std::array<uint8_t, 32> raw_digest = {};
+  CryptSha256Finish(&raw_sha, raw_digest);
+
+  RetainPtr<CPDF_Dictionary> dict = BuildJpegImageDict(doc, info);
+  RetainPtr<CPDF_Stream> stream =
+      AttachTempFileStream(doc, temp_utf8_path, std::move(dict), raw_digest,
+                           out_status);
+  if (stream && out_status) {
+    *out_status = kPathStatusSuccess;
+  }
+  return stream;
+}
+
+enum class PngFastPathOutcome {
+  kSuccess,
+  kFallbackToLibpng,
+  kFailed,
+};
+
+RetainPtr<CPDF_Dictionary> BuildPngRgbOrGrayDict(CPDF_Document* doc,
+                                                 uint32_t width,
+                                                 uint32_t height,
+                                                 int channels) {
+  auto dict = doc->New<CPDF_Dictionary>();
+  dict->SetNewFor<CPDF_Name>("Type", "XObject");
+  dict->SetNewFor<CPDF_Name>("Subtype", "Image");
+  dict->SetNewFor<CPDF_Number>("Width", static_cast<int>(width));
+  dict->SetNewFor<CPDF_Number>("Height", static_cast<int>(height));
+  dict->SetNewFor<CPDF_Name>("ColorSpace",
+                             channels == 1 ? "DeviceGray" : "DeviceRGB");
+  dict->SetNewFor<CPDF_Number>("BitsPerComponent", 8);
+  dict->SetNewFor<CPDF_Name>("Filter", "FlateDecode");
+  auto parms = dict->SetNewFor<CPDF_Dictionary>("DecodeParms");
+  parms->SetNewFor<CPDF_Number>("Predictor", 15);
+  parms->SetNewFor<CPDF_Number>("Colors", channels);
+  parms->SetNewFor<CPDF_Number>("BitsPerComponent", 8);
+  parms->SetNewFor<CPDF_Number>("Columns", static_cast<int>(width));
+  return dict;
+}
+
+PngFastPathOutcome TryIngestPngFastPath(
+    CPDF_Document* doc,
+    ImageByteSource* src,
+    const PngIhdrInfo& ihdr,
+    const char* temp_utf8_path,
+    bool want_src_sha,
+    std::array<uint8_t, 32>* out_src_sha,
+    RetainPtr<CPDF_Stream>* out_stream,
+    int* out_status) {
+  if (ihdr.bit_depth != 8 || ihdr.interlace != 0 ||
+      (ihdr.color_type != 2 && ihdr.color_type != 0)) {
+    return PngFastPathOutcome::kFallbackToLibpng;
+  }
+  const int channels = (ihdr.color_type == 2) ? 3 : 1;
+  const uint64_t row_stride =
+      1ULL + static_cast<uint64_t>(ihdr.width) * static_cast<uint64_t>(channels);
+  if (ihdr.height >
+      std::numeric_limits<uint64_t>::max() / std::max<uint64_t>(1, row_stride)) {
+    if (out_status) {
+      *out_status = kPathStatusCodecFailed;
+    }
+    return PngFastPathOutcome::kFailed;
+  }
+  const uint64_t expected_inflated =
+      static_cast<uint64_t>(ihdr.height) * row_stride;
+
+  if (!src->Reset(want_src_sha)) {
+    if (out_status) {
+      *out_status = kPathStatusIoFailed;
+    }
+    return PngFastPathOutcome::kFailed;
+  }
+  if (!ReadAndValidatePngIhdr(src).has_value()) {
+    if (out_status) {
+      *out_status = kPathStatusCodecFailed;
+    }
+    return PngFastPathOutcome::kFailed;
+  }
+
+  DataVector<uint8_t> chunk_buf(kPathExtractChunkBytes);
+  std::array<uint8_t, 8> chunk_hdr = {};
+  uint32_t chunk_len = 0;
+  std::array<uint8_t, 4> chunk_type = {};
+
+  auto read_chunk_header = [&]() -> bool {
+    if (!src->ReadExact(chunk_hdr)) {
+      return false;
+    }
+    chunk_len = ReadBe32(pdfium::span(chunk_hdr).first(4u));
+    if (chunk_len > 0x7FFFFFFFU) {
+      return false;
+    }
+    std::memcpy(chunk_type.data(), chunk_hdr.data() + 4, 4);
+    return true;
+  };
+
+  auto is_type = [&](const char* name) {
+    return std::memcmp(chunk_type.data(), name, 4) == 0;
+  };
+
+  auto verify_trailing_crc = [&](uint32_t running_crc) -> bool {
+    std::array<uint8_t, 4> crc_bytes = {};
+    if (!src->ReadExact(crc_bytes)) {
+      return false;
+    }
+    return running_crc == ReadBe32(crc_bytes);
+  };
+
+  bool found_idat = false;
+  while (read_chunk_header()) {
+    if (is_type("tRNS")) {
+      return PngFastPathOutcome::kFallbackToLibpng;
+    }
+    if (is_type("IDAT")) {
+      found_idat = true;
+      break;
+    }
+    if (is_type("IEND")) {
+      if (out_status) {
+        *out_status = kPathStatusCodecFailed;
+      }
+      return PngFastPathOutcome::kFailed;
+    }
+    const bool critical = (chunk_type[0] & 0x20) == 0;
+    if (critical && !is_type("PLTE")) {
+      if (out_status) {
+        *out_status = kPathStatusCodecFailed;
+      }
+      return PngFastPathOutcome::kFailed;
+    }
+    uint32_t crc = fxcodec::ComputeCrc32(0, chunk_type);
+    uint32_t remaining = chunk_len;
+    while (remaining > 0) {
+      const size_t step =
+          std::min<size_t>(chunk_buf.size(), static_cast<size_t>(remaining));
+      auto slice = pdfium::span(chunk_buf).first(step);
+      if (!src->ReadExact(slice)) {
+        if (out_status) {
+          *out_status = src->io_error ? kPathStatusIoFailed
+                                      : kPathStatusCodecFailed;
+        }
+        return PngFastPathOutcome::kFailed;
+      }
+      crc = fxcodec::ComputeCrc32(crc, slice);
+      remaining -= static_cast<uint32_t>(step);
+    }
+    if (!verify_trailing_crc(crc)) {
+      if (out_status) {
+        *out_status = src->io_error ? kPathStatusIoFailed
+                                    : kPathStatusCodecFailed;
+      }
+      return PngFastPathOutcome::kFailed;
+    }
+  }
+
+  if (!found_idat) {
+    if (out_status) {
+      *out_status = src->io_error ? kPathStatusIoFailed
+                                  : kPathStatusCodecFailed;
+    }
+    return PngFastPathOutcome::kFailed;
+  }
+
+  FILE* temp_fp = OpenBinaryFile(temp_utf8_path, "wb");
+  if (!temp_fp) {
+    if (out_status) {
+      *out_status = kPathStatusIoFailed;
+    }
+    return PngFastPathOutcome::kFailed;
+  }
+
+  fxcodec::StreamingZlibValidator validator;
+  if (!validator.IsValid()) {
+    fclose(temp_fp);
+    UnlinkUtf8File(temp_utf8_path);
+    if (out_status) {
+      *out_status = kPathStatusCodecFailed;
+    }
+    return PngFastPathOutcome::kFailed;
+  }
+
+  CryptSha2Context raw_sha;
+  CryptSha256Start(&raw_sha);
+  uint64_t total_idat_bytes = 0;
+  uint64_t inflated_bytes = 0;
+  bool io_failed = false;
+  bool codec_failed = false;
+
+  auto validate_inflated = [&](pdfium::span<const uint8_t> inflated) -> bool {
+    if (inflated_bytes + inflated.size() > expected_inflated) {
+      return false;
+    }
+    size_t pos = 0;
+    while (pos < inflated.size()) {
+      const uint64_t rem = (inflated_bytes + pos) % row_stride;
+      if (rem == 0) {
+        if (inflated[pos] > 4) {
+          return false;
+        }
+        pos += static_cast<size_t>(
+            std::min<uint64_t>(row_stride, inflated.size() - pos));
+      } else {
+        pos += static_cast<size_t>(
+            std::min<uint64_t>(row_stride - rem, inflated.size() - pos));
+      }
+    }
+    inflated_bytes += inflated.size();
+    return true;
+  };
+
+  auto stream_idat_chunk = [&]() -> bool {
+    uint32_t crc = fxcodec::ComputeCrc32(0, chunk_type);
+    uint32_t remaining = chunk_len;
+    while (remaining > 0) {
+      const size_t step =
+          std::min<size_t>(chunk_buf.size(), static_cast<size_t>(remaining));
+      auto slice = pdfium::span(chunk_buf).first(step);
+      if (!src->ReadExact(slice)) {
+        io_failed = src->io_error;
+        codec_failed = !io_failed;
+        return false;
+      }
+      crc = fxcodec::ComputeCrc32(crc, slice);
+      if (fwrite(slice.data(), 1, slice.size(), temp_fp) != slice.size()) {
+        io_failed = true;
+        return false;
+      }
+      CryptSha256Update(&raw_sha, slice);
+      total_idat_bytes += step;
+      if (!validator.FeedChunk(slice, validate_inflated)) {
+        codec_failed = true;
+        return false;
+      }
+      remaining -= static_cast<uint32_t>(step);
+    }
+    if (!verify_trailing_crc(crc)) {
+      io_failed = src->io_error;
+      codec_failed = !io_failed;
+      return false;
+    }
+    return true;
+  };
+
+  // Stream consecutive IDAT chunks, then trailing chunks through IEND.
+  if (stream_idat_chunk()) {
+    bool idat_open = true;
+    bool seen_iend = false;
+    while (read_chunk_header()) {
+      if (is_type("IDAT")) {
+        if (!idat_open || !stream_idat_chunk()) {
+          if (!io_failed) {
+            codec_failed = true;
+          }
+          break;
+        }
+        continue;
+      }
+      idat_open = false;
+      if (is_type("IEND")) {
+        if (chunk_len != 0 ||
+            !verify_trailing_crc(fxcodec::ComputeCrc32(0, chunk_type))) {
+          io_failed = src->io_error;
+          codec_failed = !io_failed;
+          break;
+        }
+        seen_iend = true;
+        break;
+      }
+      const bool critical = (chunk_type[0] & 0x20) == 0;
+      if (critical) {
+        codec_failed = true;
+        break;
+      }
+      uint32_t crc = fxcodec::ComputeCrc32(0, chunk_type);
+      uint32_t remaining = chunk_len;
+      while (remaining > 0) {
+        const size_t step =
+            std::min<size_t>(chunk_buf.size(), static_cast<size_t>(remaining));
+        auto slice = pdfium::span(chunk_buf).first(step);
+        if (!src->ReadExact(slice)) {
+          io_failed = src->io_error;
+          codec_failed = !io_failed;
+          break;
+        }
+        crc = fxcodec::ComputeCrc32(crc, slice);
+        remaining -= static_cast<uint32_t>(step);
+      }
+      if (io_failed || codec_failed || !verify_trailing_crc(crc)) {
+        if (!io_failed) {
+          codec_failed = true;
+        }
+        break;
+      }
+    }
+    if (!seen_iend && !io_failed) {
+      codec_failed = true;
+    }
+  }
+
+  if (!CloseOutputStream(temp_fp)) {
+    io_failed = true;
+  }
+  if (!io_failed && !codec_failed &&
+      (!validator.Finish() || inflated_bytes != expected_inflated ||
+       total_idat_bytes == 0)) {
+    codec_failed = true;
+  }
+  if (!io_failed && !codec_failed && want_src_sha &&
+      !src->DrainRemainingToSha(out_src_sha)) {
+    io_failed = true;
+  }
+
+  if (io_failed || codec_failed) {
+    UnlinkUtf8File(temp_utf8_path);
+    if (out_status) {
+      *out_status = io_failed ? kPathStatusIoFailed : kPathStatusCodecFailed;
+    }
+    return PngFastPathOutcome::kFailed;
+  }
+
+  std::array<uint8_t, 32> raw_digest = {};
+  CryptSha256Finish(&raw_sha, raw_digest);
+
+  RetainPtr<CPDF_Dictionary> dict =
+      BuildPngRgbOrGrayDict(doc, ihdr.width, ihdr.height, channels);
+  RetainPtr<CPDF_Stream> stream =
+      AttachTempFileStream(doc, temp_utf8_path, std::move(dict), raw_digest,
+                           out_status);
+  if (!stream) {
+    return PngFastPathOutcome::kFailed;
+  }
+  *out_stream = std::move(stream);
+  if (out_status) {
+    *out_status = kPathStatusSuccess;
+  }
+  return PngFastPathOutcome::kSuccess;
+}
+
+struct LibpngStreamState {
+  ImageByteSource* src = nullptr;
+  FILE* rgb_fp = nullptr;
+  FILE* alpha_fp = nullptr;
+  const char* rgb_temp_path = nullptr;
+  const char* alpha_temp_path = nullptr;
+  fxcodec::StreamingFlateDeflater rgb_deflater;
+  std::unique_ptr<fxcodec::StreamingFlateDeflater> alpha_deflater;
+  CryptSha2Context rgb_sha = {};
+  CryptSha2Context alpha_sha = {};
+  bool io_failed = false;
+  bool codec_failed = false;
+  uint32_t width = 0;
+  uint32_t height = 0;
+  bool has_alpha = false;
+};
+
+void LibpngReadFromSource(png_structp png_ptr,
+                          png_bytep out_bytes,
+                          png_size_t byte_count) {
+  auto* st = static_cast<LibpngStreamState*>(png_get_io_ptr(png_ptr));
+  auto dst = UNSAFE_BUFFERS(pdfium::span<uint8_t>(out_bytes, byte_count));
+  if (!st->src->ReadExact(dst)) {
+    if (st->src->io_error) {
+      st->io_failed = true;
+    } else {
+      st->codec_failed = true;
+    }
+    png_error(png_ptr, "PNG stream read error");
+  }
+}
+
+void EmitFilteredRgbRow(pdfium::span<const uint8_t> rgb_row,
+                        uint32_t w,
+                        pdfium::span<uint8_t> filtered_row,
+                        LibpngStreamState* st) {
+  const size_t rgb_size = static_cast<size_t>(w) * 3;
+  filtered_row[0] = 1;  // Sub filter
+  filtered_row[1] = rgb_row[0];
+  filtered_row[2] = rgb_row[1];
+  filtered_row[3] = rgb_row[2];
+  for (size_t x = 3; x < rgb_size; ++x) {
+    filtered_row[1 + x] =
+        static_cast<uint8_t>(rgb_row[x] - rgb_row[x - 3]);
+  }
+  auto sink = [st](pdfium::span<const uint8_t> out) {
+    if (out.empty()) {
+      return true;
+    }
+    CryptSha256Update(&st->rgb_sha, out);
+    if (fwrite(out.data(), 1, out.size(), st->rgb_fp) != out.size()) {
+      st->io_failed = true;
+      return false;
+    }
+    return true;
+  };
+  if (!st->rgb_deflater.DeflateChunk(filtered_row, sink)) {
+    if (!st->io_failed) {
+      st->codec_failed = true;
+    }
+  }
+}
+
+void EmitAlphaRow(pdfium::span<const uint8_t> alpha_row,
+                  LibpngStreamState* st) {
+  auto sink = [st](pdfium::span<const uint8_t> out) {
+    if (out.empty()) {
+      return true;
+    }
+    CryptSha256Update(&st->alpha_sha, out);
+    if (fwrite(out.data(), 1, out.size(), st->alpha_fp) != out.size()) {
+      st->io_failed = true;
+      return false;
+    }
+    return true;
+  };
+  if (!st->alpha_deflater->DeflateChunk(alpha_row, sink)) {
+    if (!st->io_failed) {
+      st->codec_failed = true;
+    }
+  }
+}
+
+// Keep setjmp in a frame with zero C++ objects needing destructors across
+// longjmp. All buffers are allocated in outer frames or freed before png_error.
+bool RunLibpngDecodeNoUnwind(png_structp png,
+                             png_infop info,
+                             LibpngStreamState* st,
+                             bool* out_is_interlaced,
+                             size_t* out_row_bytes,
+                             int* out_channels) {
+  if (setjmp(png_jmpbuf(png))) {
+    return false;
+  }
+  png_set_read_fn(png, st, LibpngReadFromSource);
+  png_read_info(png, info);
+
+  const png_uint_32 w = png_get_image_width(png, info);
+  const png_uint_32 h = png_get_image_height(png, info);
+  const png_byte color_type = png_get_color_type(png, info);
+  const png_byte bit_depth = png_get_bit_depth(png, info);
+  const png_byte interlace_type = png_get_interlace_type(png, info);
+
+  if (w == 0 || h == 0 ||
+      w > static_cast<png_uint_32>(std::numeric_limits<int>::max()) ||
+      h > static_cast<png_uint_32>(std::numeric_limits<int>::max())) {
+    st->codec_failed = true;
+    return false;
+  }
+
+  if (bit_depth == 16) {
+    png_set_strip_16(png);
+  }
+  if (color_type == PNG_COLOR_TYPE_PALETTE) {
+    png_set_palette_to_rgb(png);
+  }
+  if (color_type == PNG_COLOR_TYPE_GRAY && bit_depth < 8) {
+    png_set_expand_gray_1_2_4_to_8(png);
+  }
+  if (png_get_valid(png, info, PNG_INFO_tRNS)) {
+    png_set_tRNS_to_alpha(png);
+  }
+  const bool has_alpha = (color_type & PNG_COLOR_MASK_ALPHA) ||
+                         png_get_valid(png, info, PNG_INFO_tRNS);
+  if (!(color_type & PNG_COLOR_MASK_COLOR)) {
+    png_set_gray_to_rgb(png);
+  }
+  png_read_update_info(png, info);
+
+  st->width = w;
+  st->height = h;
+  st->has_alpha = has_alpha;
+  *out_is_interlaced = interlace_type != PNG_INTERLACE_NONE;
+  *out_row_bytes = png_get_rowbytes(png, info);
+  *out_channels = png_get_channels(png, info);
+  return true;
+}
+
+bool RunLibpngReadRowNoUnwind(png_structp png, png_bytep row_ptr) {
+  if (setjmp(png_jmpbuf(png))) {
+    return false;
+  }
+  png_read_row(png, row_ptr, nullptr);
+  return true;
+}
+
+bool RunLibpngReadImageNoUnwind(png_structp png, png_bytep* rows) {
+  if (setjmp(png_jmpbuf(png))) {
+    return false;
+  }
+  png_read_image(png, rows);
+  return true;
+}
+
+bool RunLibpngReadEndNoUnwind(png_structp png) {
+  if (setjmp(png_jmpbuf(png))) {
+    return false;
+  }
+  png_read_end(png, nullptr);
+  return true;
+}
+
+RetainPtr<CPDF_Stream> IngestPngViaLibpng(CPDF_Document* doc,
+                                          ImageByteSource* src,
+                                          const char* temp_utf8_path,
+                                          const char* smask_temp_utf8_path,
+                                          bool want_src_sha,
+                                          std::array<uint8_t, 32>* out_src_sha,
+                                          int* out_w,
+                                          int* out_h,
+                                          int* out_status) {
+  if (!src->Reset(want_src_sha)) {
+    if (out_status) {
+      *out_status = kPathStatusIoFailed;
+    }
+    return nullptr;
+  }
+
+  png_structp png =
+      png_create_read_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
+  if (!png) {
+    if (out_status) {
+      *out_status = kPathStatusCodecFailed;
+    }
+    return nullptr;
+  }
+  png_infop info = png_create_info_struct(png);
+  if (!info) {
+    png_destroy_read_struct(&png, nullptr, nullptr);
+    if (out_status) {
+      *out_status = kPathStatusCodecFailed;
+    }
+    return nullptr;
+  }
+
+  LibpngStreamState st;
+  st.src = src;
+  st.rgb_temp_path = temp_utf8_path;
+  st.alpha_temp_path = smask_temp_utf8_path;
+  CryptSha256Start(&st.rgb_sha);
+  CryptSha256Start(&st.alpha_sha);
+
+  auto cleanup_on_fail = [&](int status) -> RetainPtr<CPDF_Stream> {
+    if (st.rgb_fp) {
+      fclose(st.rgb_fp);
+      st.rgb_fp = nullptr;
+    }
+    if (st.alpha_fp) {
+      fclose(st.alpha_fp);
+      st.alpha_fp = nullptr;
+    }
+    UnlinkUtf8File(temp_utf8_path);
+    if (smask_temp_utf8_path && smask_temp_utf8_path[0] != '\0') {
+      UnlinkUtf8File(smask_temp_utf8_path);
+    }
+    if (png) {
+      png_destroy_read_struct(&png, &info, nullptr);
+    }
+    if (out_status) {
+      *out_status = status;
+    }
+    return nullptr;
+  };
+
+  if (!st.rgb_deflater.IsValid()) {
+    return cleanup_on_fail(kPathStatusCodecFailed);
+  }
+
+  bool is_interlaced = false;
+  size_t row_bytes = 0;
+  int channels = 0;
+  if (!RunLibpngDecodeNoUnwind(png, info, &st, &is_interlaced, &row_bytes,
+                               &channels)) {
+    return cleanup_on_fail(st.io_failed ? kPathStatusIoFailed
+                                        : kPathStatusCodecFailed);
+  }
+
+  const size_t rgb_size = static_cast<size_t>(st.width) * 3;
+  if (row_bytes < rgb_size || (st.has_alpha && channels != 4 && row_bytes < rgb_size)) {
+    return cleanup_on_fail(kPathStatusCodecFailed);
+  }
+
+  st.rgb_fp = OpenBinaryFile(temp_utf8_path, "wb");
+  if (!st.rgb_fp) {
+    return cleanup_on_fail(kPathStatusIoFailed);
+  }
+  const bool emit_smask = st.has_alpha && channels == 4;
+  if (emit_smask) {
+    if (!smask_temp_utf8_path || smask_temp_utf8_path[0] == '\0') {
+      return cleanup_on_fail(kPathStatusIoFailed);
+    }
+    st.alpha_fp = OpenBinaryFile(smask_temp_utf8_path, "wb");
+    if (!st.alpha_fp) {
+      return cleanup_on_fail(kPathStatusIoFailed);
+    }
+    st.alpha_deflater = std::make_unique<fxcodec::StreamingFlateDeflater>();
+    if (!st.alpha_deflater->IsValid()) {
+      return cleanup_on_fail(kPathStatusCodecFailed);
+    }
+  }
+
+  DataVector<uint8_t> filtered_row(1 + rgb_size);
+  DataVector<uint8_t> rgb_scratch(emit_smask ? rgb_size : 0);
+  DataVector<uint8_t> alpha_row(emit_smask ? st.width : 0);
+
+  auto process_row = [&](pdfium::span<const uint8_t> src_row) -> bool {
+    if (emit_smask) {
+      for (uint32_t x = 0; x < st.width; ++x) {
+        const size_t s = static_cast<size_t>(x) * 4;
+        const size_t d = static_cast<size_t>(x) * 3;
+        rgb_scratch[d + 0] = src_row[s + 0];
+        rgb_scratch[d + 1] = src_row[s + 1];
+        rgb_scratch[d + 2] = src_row[s + 2];
+        alpha_row[x] = src_row[s + 3];
+      }
+      EmitFilteredRgbRow(rgb_scratch, st.width, filtered_row, &st);
+      if (!st.io_failed && !st.codec_failed) {
+        EmitAlphaRow(alpha_row, &st);
+      }
+    } else {
+      EmitFilteredRgbRow(src_row.first(rgb_size), st.width, filtered_row, &st);
+    }
+    return !st.io_failed && !st.codec_failed;
+  };
+
+  if (!is_interlaced) {
+    DataVector<uint8_t> raw_row(row_bytes);
+    for (uint32_t y = 0; y < st.height; ++y) {
+      if (!RunLibpngReadRowNoUnwind(png, raw_row.data())) {
+        return cleanup_on_fail(st.io_failed ? kPathStatusIoFailed
+                                            : kPathStatusCodecFailed);
+        }
+      if (!process_row(raw_row)) {
+        return cleanup_on_fail(st.io_failed ? kPathStatusIoFailed
+                                            : kPathStatusCodecFailed);
+      }
+    }
+  } else {
+    if (row_bytes >
+        kMaxInterlacedDecodeBytes / std::max<uint32_t>(1, st.height)) {
+      return cleanup_on_fail(kPathStatusCodecFailed);
+    }
+    DataVector<uint8_t> raw(row_bytes * st.height);
+    std::vector<png_bytep> rows(st.height);
+    for (uint32_t y = 0; y < st.height; ++y) {
+      rows[y] = raw.data() + static_cast<size_t>(y) * row_bytes;
+    }
+    if (!RunLibpngReadImageNoUnwind(png, rows.data())) {
+      return cleanup_on_fail(st.io_failed ? kPathStatusIoFailed
+                                          : kPathStatusCodecFailed);
+    }
+    for (uint32_t y = 0; y < st.height; ++y) {
+      if (!process_row(
+              pdfium::span(raw).subspan(static_cast<size_t>(y) * row_bytes,
+                                        row_bytes))) {
+        return cleanup_on_fail(st.io_failed ? kPathStatusIoFailed
+                                            : kPathStatusCodecFailed);
+      }
+    }
+  }
+
+  if (!RunLibpngReadEndNoUnwind(png)) {
+    return cleanup_on_fail(st.io_failed ? kPathStatusIoFailed
+                                        : kPathStatusCodecFailed);
+  }
+  png_destroy_read_struct(&png, &info, nullptr);
+  png = nullptr;
+  info = nullptr;
+
+  auto finish_rgb = [&st](pdfium::span<const uint8_t> out) {
+    if (out.empty()) {
+      return true;
+    }
+    CryptSha256Update(&st.rgb_sha, out);
+    if (fwrite(out.data(), 1, out.size(), st.rgb_fp) != out.size()) {
+      st.io_failed = true;
+      return false;
+    }
+    return true;
+  };
+  if (!st.rgb_deflater.Finish(finish_rgb)) {
+    return cleanup_on_fail(st.io_failed ? kPathStatusIoFailed
+                                        : kPathStatusCodecFailed);
+  }
+  if (!CloseOutputStream(st.rgb_fp)) {
+    st.rgb_fp = nullptr;
+    return cleanup_on_fail(kPathStatusIoFailed);
+  }
+  st.rgb_fp = nullptr;
+
+  if (emit_smask) {
+    auto finish_alpha = [&st](pdfium::span<const uint8_t> out) {
+      if (out.empty()) {
+        return true;
+      }
+      CryptSha256Update(&st.alpha_sha, out);
+      if (fwrite(out.data(), 1, out.size(), st.alpha_fp) != out.size()) {
+        st.io_failed = true;
+        return false;
+      }
+      return true;
+    };
+    if (!st.alpha_deflater->Finish(finish_alpha)) {
+      return cleanup_on_fail(st.io_failed ? kPathStatusIoFailed
+                                          : kPathStatusCodecFailed);
+    }
+    if (!CloseOutputStream(st.alpha_fp)) {
+      st.alpha_fp = nullptr;
+      return cleanup_on_fail(kPathStatusIoFailed);
+    }
+    st.alpha_fp = nullptr;
+  }
+
+  if (want_src_sha && !src->DrainRemainingToSha(out_src_sha)) {
+    return cleanup_on_fail(kPathStatusIoFailed);
+  }
+
+  std::array<uint8_t, 32> rgb_digest = {};
+  CryptSha256Finish(&st.rgb_sha, rgb_digest);
+  RetainPtr<CPDF_Dictionary> dict =
+      BuildPngRgbOrGrayDict(doc, st.width, st.height, 3);
+
+  uint32_t smask_objnum = 0;
+  if (emit_smask) {
+    std::array<uint8_t, 32> alpha_digest = {};
+    CryptSha256Finish(&st.alpha_sha, alpha_digest);
+    auto mask_dict = doc->New<CPDF_Dictionary>();
+    mask_dict->SetNewFor<CPDF_Name>("Type", "XObject");
+    mask_dict->SetNewFor<CPDF_Name>("Subtype", "Image");
+    mask_dict->SetNewFor<CPDF_Number>("Width", static_cast<int>(st.width));
+    mask_dict->SetNewFor<CPDF_Number>("Height", static_cast<int>(st.height));
+    mask_dict->SetNewFor<CPDF_Name>("ColorSpace", "DeviceGray");
+    mask_dict->SetNewFor<CPDF_Number>("BitsPerComponent", 8);
+    mask_dict->SetNewFor<CPDF_Name>("Filter", "FlateDecode");
+    RetainPtr<CPDF_Stream> smask_stream = AttachTempFileStream(
+        doc, smask_temp_utf8_path, std::move(mask_dict), alpha_digest,
+        out_status);
+    if (!smask_stream) {
+      UnlinkUtf8File(temp_utf8_path);
+      return nullptr;
+    }
+    smask_objnum = smask_stream->GetObjNum();
+    dict->SetNewFor<CPDF_Reference>("SMask", doc, smask_objnum);
+  }
+
+  RetainPtr<CPDF_Stream> img_stream = AttachTempFileStream(
+      doc, temp_utf8_path, std::move(dict), rgb_digest, out_status);
+  if (!img_stream) {
+    if (smask_objnum != 0) {
+      doc->DeleteIndirectObject(smask_objnum);
+    }
+    return nullptr;
+  }
+
+  *out_w = static_cast<int>(st.width);
+  *out_h = static_cast<int>(st.height);
+  if (out_status) {
+    *out_status = kPathStatusSuccess;
+  }
+  return img_stream;
+}
+
+RetainPtr<CPDF_Stream> CreateImageXObjectFromSource(
+    CPDF_Document* doc,
+    ImageByteSource* src,
+    const char* temp_utf8_path,
+    const char* smask_temp_utf8_path,
+    int* out_width,
+    int* out_height,
+    char* out_sha256_hex,
+    unsigned long sha256_cap,
+    int* out_status) {
+  if (out_width) {
+    *out_width = 0;
+  }
+  if (out_height) {
+    *out_height = 0;
+  }
+  if (out_status) {
+    *out_status = kPathStatusCodecFailed;
+  }
+  if (!doc || !temp_utf8_path || temp_utf8_path[0] == '\0') {
+    if (out_status) {
+      *out_status = kPathStatusIoFailed;
+    }
+    return nullptr;
+  }
+  if (!src->Reset(false)) {
+    if (out_status) {
+      *out_status = kPathStatusIoFailed;
+    }
+    return nullptr;
+  }
+
+  std::array<uint8_t, 8> head = {};
+  const size_t head_got = src->ReadSome(head);
+  if (head_got < 4) {
+    if (out_status) {
+      *out_status = src->io_error ? kPathStatusIoFailed
+                                  : kPathStatusCodecFailed;
+    }
+    return nullptr;
+  }
+
+  const bool want_sha = out_sha256_hex && sha256_cap >= 65;
+  std::array<uint8_t, 32> src_sha = {};
+
+  if (head_got >= 8 &&
+      std::memcmp(head.data(), kPngSignature, sizeof(kPngSignature)) == 0) {
+    if (!src->Reset(false)) {
+      if (out_status) {
+        *out_status = kPathStatusIoFailed;
+      }
+      return nullptr;
+    }
+    std::optional<PngIhdrInfo> ihdr = ReadAndValidatePngIhdr(src);
+    if (!ihdr.has_value()) {
+      if (out_status) {
+        *out_status = src->io_error ? kPathStatusIoFailed
+                                    : kPathStatusCodecFailed;
+      }
+      return nullptr;
+    }
+    RetainPtr<CPDF_Stream> fast_stream;
+    const PngFastPathOutcome fast_outcome = TryIngestPngFastPath(
+        doc, src, *ihdr, temp_utf8_path, want_sha, &src_sha, &fast_stream,
+        out_status);
+    if (fast_outcome == PngFastPathOutcome::kSuccess) {
+      if (out_width) {
+        *out_width = static_cast<int>(ihdr->width);
+      }
+      if (out_height) {
+        *out_height = static_cast<int>(ihdr->height);
+      }
+      if (want_sha) {
+        WriteSha256Hex(src_sha, out_sha256_hex, sha256_cap);
+      }
+      return fast_stream;
+    }
+    if (fast_outcome == PngFastPathOutcome::kFailed) {
+      return nullptr;
+    }
+    int w = 0;
+    int h = 0;
+    RetainPtr<CPDF_Stream> slow_stream = IngestPngViaLibpng(
+        doc, src, temp_utf8_path, smask_temp_utf8_path, want_sha, &src_sha,
+        &w, &h, out_status);
+    if (slow_stream) {
+      if (out_width) {
+        *out_width = w;
+      }
+      if (out_height) {
+        *out_height = h;
+      }
+      if (want_sha) {
+        WriteSha256Hex(src_sha, out_sha256_hex, sha256_cap);
+      }
+    }
+    return slow_stream;
+  }
+
+  if (head[0] == 0xFF && head[1] == 0xD8 && head[2] == 0xFF) {
+    std::optional<JpegModule::ImageInfo> jpeg_info = LoadJpegInfoFromSource(src);
+    if (!jpeg_info.has_value()) {
+      if (out_status) {
+        *out_status = src->io_error ? kPathStatusIoFailed
+                                    : kPathStatusCodecFailed;
+      }
+      return nullptr;
+    }
+    RetainPtr<CPDF_Stream> jpeg_stream = IngestJpegToTemp(
+        doc, src, *jpeg_info, temp_utf8_path, want_sha, &src_sha, out_status);
+    if (jpeg_stream) {
+      if (out_width) {
+        *out_width = static_cast<int>(jpeg_info->width);
+      }
+      if (out_height) {
+        *out_height = static_cast<int>(jpeg_info->height);
+      }
+      if (want_sha) {
+        WriteSha256Hex(src_sha, out_sha256_hex, sha256_cap);
+      }
+    }
+    return jpeg_stream;
+  }
+
+  return nullptr;
+}
+
+unsigned int BuildImageDrawingFormXObject(CPDF_Document* doc,
+                                          RetainPtr<CPDF_Stream> img_stream,
+                                          int w,
+                                          int h) {
+  if (!doc || !img_stream || w <= 0 || h <= 0) {
+    return 0;
+  }
+  const float scale =
+      std::min(1.0f, kMaxDrawingSize / static_cast<float>(std::max(w, h)));
+  const float draw_w = static_cast<float>(w) * scale;
+  const float draw_h = static_cast<float>(h) * scale;
+
+  auto res = pdfium::MakeRetain<CPDF_Dictionary>(doc->GetByteStringPool());
+  res->GetOrCreateDictFor("XObject")
+      ->SetNewFor<CPDF_Reference>("Im0", doc, img_stream->GetObjNum());
+
+  auto form_dict =
+      pdfium::MakeRetain<CPDF_Dictionary>(doc->GetByteStringPool());
+  form_dict->SetNewFor<CPDF_Name>("Type", "XObject");
+  form_dict->SetNewFor<CPDF_Name>("Subtype", "Form");
+  form_dict->SetNewFor<CPDF_Number>("FormType", 1);
+  auto bbox = form_dict->SetNewFor<CPDF_Array>("BBox");
+  bbox->AppendNew<CPDF_Number>(0.0f);
+  bbox->AppendNew<CPDF_Number>(0.0f);
+  bbox->AppendNew<CPDF_Number>(draw_w);
+  bbox->AppendNew<CPDF_Number>(draw_h);
+  auto mat = form_dict->SetNewFor<CPDF_Array>("Matrix");
+  mat->AppendNew<CPDF_Number>(1.0f);
+  mat->AppendNew<CPDF_Number>(0.0f);
+  mat->AppendNew<CPDF_Number>(0.0f);
+  mat->AppendNew<CPDF_Number>(1.0f);
+  mat->AppendNew<CPDF_Number>(0.0f);
+  mat->AppendNew<CPDF_Number>(0.0f);
+  form_dict->SetFor("Resources", std::move(res));
+
+  std::ostringstream cs;
+  cs.imbue(std::locale::classic());
+  cs << "q\n" << draw_w << " 0 0 " << draw_h << " 0 0 cm\n/Im0 Do\nQ\n";
+  const std::string cs_str = cs.str();
+  DataVector<uint8_t> cs_vec(cs_str.begin(), cs_str.end());
+  auto form_stream =
+      doc->NewIndirect<CPDF_Stream>(std::move(cs_vec), std::move(form_dict));
+  return form_stream ? form_stream->GetObjNum() : 0;
+}
+
+void CleanupImageStreamObjects(CPDF_Document* doc,
+                               const RetainPtr<CPDF_Stream>& img_stream) {
+  if (!doc || !img_stream) {
+    return;
+  }
+  uint32_t smask_objnum = 0;
+  if (RetainPtr<const CPDF_Dictionary> dict = img_stream->GetDict()) {
+    if (RetainPtr<const CPDF_Object> smask = dict->GetObjectFor("SMask")) {
+      if (const CPDF_Reference* ref = smask->AsReference()) {
+        smask_objnum = ref->GetRefObjNum();
+      }
+    }
+  }
+  if (img_stream->GetObjNum() != 0) {
+    doc->DeleteIndirectObject(img_stream->GetObjNum());
+  }
+  if (smask_objnum != 0) {
+    doc->DeleteIndirectObject(smask_objnum);
+  }
+}
+
+}  // namespace
+
+namespace epdf_baidu {
+
+bool SniffImageFile(const char* image_utf8_path,
+                    int* out_mime_code,
+                    int* out_width,
+                    int* out_height) {
+  if (out_mime_code) {
+    *out_mime_code = kImageMimeUnsupported;
+  }
+  if (out_width) {
+    *out_width = 0;
+  }
+  if (out_height) {
+    *out_height = 0;
+  }
+  FILE* fp = OpenBinaryFile(image_utf8_path, "rb");
+  if (!fp) {
+    return false;
+  }
+  ImageByteSource src;
+  src.fp = fp;
+  std::array<uint8_t, 8> head = {};
+  const size_t got = src.ReadSome(head);
+  bool ok = false;
+  if (got >= 8 &&
+      std::memcmp(head.data(), kPngSignature, sizeof(kPngSignature)) == 0) {
+    if (src.Reset(false)) {
+      if (auto ihdr = ReadAndValidatePngIhdr(&src)) {
+        if (out_mime_code) {
+          *out_mime_code = kImageMimePng;
+        }
+        if (out_width) {
+          *out_width = static_cast<int>(ihdr->width);
+        }
+        if (out_height) {
+          *out_height = static_cast<int>(ihdr->height);
+        }
+        ok = true;
+      }
+    }
+  } else if (got >= 4 && head[0] == 0xFF && head[1] == 0xD8 &&
+             head[2] == 0xFF) {
+    if (auto jpeg_info = LoadJpegInfoFromSource(&src)) {
+      if (out_mime_code) {
+        *out_mime_code = kImageMimeJpeg;
+      }
+      if (out_width) {
+        *out_width = static_cast<int>(jpeg_info->width);
+      }
+      if (out_height) {
+        *out_height = static_cast<int>(jpeg_info->height);
+      }
+      ok = true;
+    }
+  }
+  fclose(fp);
+  return ok;
+}
+
+RetainPtr<CPDF_Stream> CreateImageXObjectFromPath(
+    CPDF_Document* doc,
+    const char* image_utf8_path,
+    const char* temp_utf8_path,
+    const char* smask_temp_utf8_path,
+    int* out_width,
+    int* out_height,
+    char* out_sha256_hex,
+    unsigned long sha256_cap,
+    int* out_status) {
+  if (out_status) {
+    *out_status = kPathStatusIoFailed;
+  }
+  FILE* src_fp = OpenBinaryFile(image_utf8_path, "rb");
+  if (!src_fp) {
+    return nullptr;
+  }
+  ImageByteSource src;
+  src.fp = src_fp;
+  RetainPtr<CPDF_Stream> stream = CreateImageXObjectFromSource(
+      doc, &src, temp_utf8_path, smask_temp_utf8_path, out_width, out_height,
+      out_sha256_hex, sha256_cap, out_status);
+  fclose(src_fp);
+  return stream;
+}
+
+RetainPtr<CPDF_Stream> CreateImageXObjectFromMemoryToTemp(
+    CPDF_Document* doc,
+    const uint8_t* image_data,
+    unsigned long image_size,
+    const char* temp_utf8_path,
+    const char* smask_temp_utf8_path,
+    int* out_width,
+    int* out_height,
+    int* out_status) {
+  if (!image_data || image_size < 4) {
+    if (out_status) {
+      *out_status = kPathStatusCodecFailed;
+    }
+    return nullptr;
+  }
+  ImageByteSource src;
+  src.mem = image_data;
+  src.mem_size = static_cast<size_t>(image_size);
+  return CreateImageXObjectFromSource(
+      doc, &src, temp_utf8_path, smask_temp_utf8_path, out_width, out_height,
+      nullptr, 0, out_status);
+}
+
+}  // namespace epdf_baidu
+
+FPDF_EXPORT FPDF_BOOL FPDF_CALLCONV
+EPDFBaidu_ImageSniffPath(FPDF_BYTESTRING image_utf8_path,
+                         int* out_mime_code,
+                         int* out_width,
+                         int* out_height) {
+  return epdf_baidu::SniffImageFile(image_utf8_path, out_mime_code, out_width,
+                                    out_height);
+}
+
+FPDF_EXPORT unsigned int FPDF_CALLCONV
+EPDFBaidu_DocImportImageDrawingFromPath(FPDF_DOCUMENT document,
+                                        FPDF_BYTESTRING image_utf8_path,
+                                        FPDF_BYTESTRING temp_utf8_path,
+                                        FPDF_BYTESTRING smask_temp_utf8_path,
+                                        int* out_width,
+                                        int* out_height,
+                                        char* out_sha256_hex,
+                                        unsigned long sha256_cap,
+                                        int* out_status) {
+  if (out_width) {
+    *out_width = 0;
+  }
+  if (out_height) {
+    *out_height = 0;
+  }
+  if (out_status) {
+    *out_status = epdf_baidu::kPathStatusIoFailed;
+  }
+  CPDF_Document* doc = CPDFDocumentFromFPDFDocument(document);
+  if (!doc) {
+    return 0;
+  }
+  CPDF_DocumentViewScope view(doc);
+  int w = 0;
+  int h = 0;
+  RetainPtr<CPDF_Stream> img_stream = epdf_baidu::CreateImageXObjectFromPath(
+      doc, image_utf8_path, temp_utf8_path, smask_temp_utf8_path, &w, &h,
+      out_sha256_hex, sha256_cap, out_status);
+  if (!img_stream) {
+    return 0;
+  }
+  const unsigned int objnum =
+      BuildImageDrawingFormXObject(doc, img_stream, w, h);
+  if (objnum == 0) {
+    CleanupImageStreamObjects(doc, img_stream);
+    if (out_status) {
+      *out_status = epdf_baidu::kPathStatusCodecFailed;
+    }
+    return 0;
+  }
+  if (out_width) {
+    *out_width = w;
+  }
+  if (out_height) {
+    *out_height = h;
+  }
+  return objnum;
+}
+
+FPDF_EXPORT unsigned int FPDF_CALLCONV
+EPDFBaidu_DocImportImageDrawingToTempPath(FPDF_DOCUMENT document,
+                                          const uint8_t* image_data,
+                                          unsigned long image_size,
+                                          FPDF_BYTESTRING temp_utf8_path,
+                                          FPDF_BYTESTRING smask_temp_utf8_path,
+                                          int* out_width,
+                                          int* out_height,
+                                          int* out_status) {
+  if (out_width) {
+    *out_width = 0;
+  }
+  if (out_height) {
+    *out_height = 0;
+  }
+  if (out_status) {
+    *out_status = epdf_baidu::kPathStatusCodecFailed;
+  }
+  CPDF_Document* doc = CPDFDocumentFromFPDFDocument(document);
+  if (!doc) {
+    return 0;
+  }
+  CPDF_DocumentViewScope view(doc);
+  int w = 0;
+  int h = 0;
+  RetainPtr<CPDF_Stream> img_stream =
+      epdf_baidu::CreateImageXObjectFromMemoryToTemp(
+          doc, image_data, image_size, temp_utf8_path, smask_temp_utf8_path, &w,
+          &h, out_status);
+  if (!img_stream) {
+    return 0;
+  }
+  const unsigned int objnum =
+      BuildImageDrawingFormXObject(doc, img_stream, w, h);
+  if (objnum == 0) {
+    CleanupImageStreamObjects(doc, img_stream);
+    if (out_status) {
+      *out_status = epdf_baidu::kPathStatusCodecFailed;
+    }
+    return 0;
+  }
+  if (out_width) {
+    *out_width = w;
+  }
+  if (out_height) {
+    *out_height = h;
+  }
+  return objnum;
 }

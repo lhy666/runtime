@@ -126,6 +126,33 @@ class StreamingFlateInflater {
   bool input_eof_ = false;
 };
 
+// EmbedPDF(baidu-streaming-image-undo): incremental CRC-32 and strict zlib
+// validator for streaming PNG IDAT verification without buffering decoded pixels.
+uint32_t ComputeCrc32(uint32_t initial_crc, pdfium::span<const uint8_t> data);
+
+class StreamingZlibValidator {
+ public:
+  StreamingZlibValidator();
+  ~StreamingZlibValidator();
+
+  StreamingZlibValidator(const StreamingZlibValidator&) = delete;
+  StreamingZlibValidator& operator=(const StreamingZlibValidator&) = delete;
+
+  bool IsValid() const { return valid_; }
+  bool FeedChunk(
+      pdfium::span<const uint8_t> input,
+      const std::function<bool(pdfium::span<const uint8_t>)>& visitor);
+  bool Finish() const { return valid_ && stream_ended_; }
+
+ private:
+  struct InflateDeleter {
+    void operator()(z_stream_s* context) const;
+  };
+  std::unique_ptr<z_stream_s, InflateDeleter> context_;
+  bool valid_ = false;
+  bool stream_ended_ = false;
+};
+
 class FlateModule {
  public:
   static std::unique_ptr<ScanlineDecoder> CreateDecoder(

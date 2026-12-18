@@ -65,6 +65,25 @@ EPDFBaidu_PagesImportRaw(FPDF_DOCUMENT document,
                          const void* capture,
                          unsigned long size);
 
+// Enable or disable retaining live layer file-backed stream references
+// (/LayerFileStreams) inside raw undo captures for local persistent sessions.
+FPDF_EXPORT FPDF_BOOL FPDF_CALLCONV
+EPDFBaidu_LayerSetRetainFileStreamReferences(FPDF_DOCUMENT document,
+                                             FPDF_BOOL enable);
+
+// Compute a canonical SHA-256 hex digest of indirect dictionary |objnum| and
+// the layer objects reachable through |deep_keys| (excluding |skip_keys|),
+// followed by optional |suffix_utf8|, using O(1) memory for large file-backed
+// streams instead of decompressing them into memory.
+FPDF_EXPORT FPDF_BOOL FPDF_CALLCONV
+EPDFBaidu_DocDigestDictCanonicalSha256(FPDF_DOCUMENT document,
+                                       uint32_t objnum,
+                                       FPDF_BYTESTRING deep_keys,
+                                       FPDF_BYTESTRING skip_keys,
+                                       FPDF_BYTESTRING suffix_utf8,
+                                       char* out_sha256_hex,
+                                       unsigned long sha256_cap);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif  // __cplusplus

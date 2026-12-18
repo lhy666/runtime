@@ -8,6 +8,9 @@
 
 #include "public/epdf_baidu_file.h"
 #include "public/epdf_baidu_attachment.h"
+#include "public/epdf_baidu_decorations.h"
+#include "public/epdf_baidu_image.h"
+#include "public/epdf_baidu_ppo.h"
 #include "public/epdf_baidu_range.h"
 #include "public/epdf_baidu_security.h"
 
@@ -17,6 +20,7 @@
 
 #include <algorithm>
 #include <array>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -33,14 +37,18 @@
 #include "core/fpdfapi/parser/cpdf_stream.h"
 #include "core/fpdfapi/parser/cpdf_string.h"
 #include "core/fpdfdoc/cpdf_filespec.h"
+#include "core/fxcodec/flate/flatemodule.h"
 #include "core/fxcrt/cfx_read_only_span_stream.h"
 #include "core/fxcrt/data_vector.h"
 #include "core/fxcrt/fx_stream.h"
 #include "core/fxcrt/retain_ptr.h"
 #include "fpdfsdk/cpdfsdk_helpers.h"
 #include "public/cpp/fpdf_scopers.h"
+#include "public/epdf_annot.h"
 #include "public/epdf_attachment.h"
+#include "public/epdf_capture.h"
 #include "public/epdf_digest.h"
+#include "public/epdf_edit.h"
 #include "public/epdf_layer.h"
 #include "public/epdf_save.h"
 #include "public/epdf_view.h"
@@ -50,6 +58,7 @@
 #include "public/fpdfview.h"
 #include "testing/embedder_test.h"
 #include "testing/fx_string_testhelpers.h"
+#include "testing/utils/path_service.h"
 
 #if BUILDFLAG(IS_POSIX)
 #include <fcntl.h>
@@ -1295,6 +1304,515 @@ TEST_F(EPDFBaiduLargeFileEmbedderTest,
   EXPECT_EQ(EPDFAttachmentExtractStatus_kSizeLimitExceeded, status);
   EXPECT_EQ(nullptr, out_buf);
   EXPECT_EQ(0u, out_size);
+}
+
+namespace {
+
+void AppendBe32(std::vector<uint8_t>* out, uint32_t v) {
+  out->push_back(static_cast<uint8_t>((v >> 24) & 0xff));
+  out->push_back(static_cast<uint8_t>((v >> 16) & 0xff));
+  out->push_back(static_cast<uint8_t>((v >> 8) & 0xff));
+  out->push_back(static_cast<uint8_t>(v & 0xff));
+}
+
+void AppendPngChunk(std::vector<uint8_t>* out,
+                    const char type[4],
+                    pdfium::span<const uint8_t> data) {
+  AppendBe32(out, static_cast<uint32_t>(data.size()));
+  const size_t type_pos = out->size();
+  out->insert(out->end(), type, type + 4);
+  out->insert(out->end(), data.begin(), data.end());
+  const uint32_t crc = fxcodec::ComputeCrc32(
+      0, pdfium::span(*out).subspan(type_pos, 4u + data.size()));
+  AppendBe32(out, crc);
+}
+
+uint32_t ComputeAdler32(pdfium::span<const uint8_t> data) {
+  uint32_t s1 = 1;
+  uint32_t s2 = 0;
+  for (uint8_t b : data) {
+    s1 = (s1 + b) % 65521u;
+    s2 = (s2 + s1) % 65521u;
+  }
+  return (s2 << 16) | s1;
+}
+
+// Build a deterministic valid PNG using uncompressed zlib stored blocks so
+// tests can construct exact RGB / Gray / RGBA images (including >64 KiB IDAT)
+// cleanly without needing private libpng/zlib test headers.
+std::vector<uint8_t> BuildUncompressedPng(int width,
+                                          int height,
+                                          int color_type,
+                                          uint8_t seed) {
+  const int channels =
+      color_type == 0 ? 1 : (color_type == 2 ? 3 : 4);
+  const size_t row_bytes = 1 + static_cast<size_t>(width) * channels;
+  std::vector<uint8_t> raw(row_bytes * static_cast<size_t>(height), 0);
+  for (int y = 0; y < height; ++y) {
+    uint8_t* row = raw.data() + static_cast<size_t>(y) * row_bytes;
+    row[0] = 0;  // Filter None
+    for (int x = 0; x < width; ++x) {
+      for (int c = 0; c < channels; ++c) {
+        row[1 + static_cast<size_t>(x) * channels + c] =
+            static_cast<uint8_t>((seed + x * 17 + y * 31 + c * 73) & 0xff);
+      }
+    }
+  }
+
+  std::vector<uint8_t> zlib_stream;
+  zlib_stream.push_back(0x78);
+  zlib_stream.push_back(0x01);
+  size_t offset = 0;
+  while (offset < raw.size()) {
+    const size_t block_len = std::min<size_t>(65535u, raw.size() - offset);
+    const bool final_block = (offset + block_len == raw.size());
+    zlib_stream.push_back(final_block ? 0x01 : 0x00);
+    zlib_stream.push_back(static_cast<uint8_t>(block_len & 0xff));
+    zlib_stream.push_back(static_cast<uint8_t>((block_len >> 8) & 0xff));
+    const uint16_t nlen = static_cast<uint16_t>(~block_len);
+    zlib_stream.push_back(static_cast<uint8_t>(nlen & 0xff));
+    zlib_stream.push_back(static_cast<uint8_t>((nlen >> 8) & 0xff));
+    zlib_stream.insert(zlib_stream.end(), raw.begin() + offset,
+                       raw.begin() + offset + block_len);
+    offset += block_len;
+  }
+  AppendBe32(&zlib_stream, ComputeAdler32(raw));
+
+  std::vector<uint8_t> png = {0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A};
+  std::vector<uint8_t> ihdr;
+  AppendBe32(&ihdr, static_cast<uint32_t>(width));
+  AppendBe32(&ihdr, static_cast<uint32_t>(height));
+  ihdr.push_back(8);
+  ihdr.push_back(static_cast<uint8_t>(color_type));
+  ihdr.push_back(0);
+  ihdr.push_back(0);
+  ihdr.push_back(0);
+  AppendPngChunk(&png, "IHDR", ihdr);
+
+  // Split IDAT across two chunks when large to exercise multi-IDAT streaming.
+  const size_t split =
+      zlib_stream.size() > 16384 ? zlib_stream.size() / 2 : zlib_stream.size();
+  AppendPngChunk(&png, "IDAT", pdfium::span(zlib_stream).first(split));
+  if (split < zlib_stream.size()) {
+    AppendPngChunk(&png, "IDAT", pdfium::span(zlib_stream).subspan(split));
+  }
+  AppendPngChunk(&png, "IEND", {});
+  return png;
+}
+
+bool WriteBytesToFile(const std::string& path,
+                      pdfium::span<const uint8_t> bytes) {
+  FILE* fp = fopen(path.c_str(), "wb");
+  if (!fp) {
+    return false;
+  }
+  const bool ok =
+      bytes.empty() || fwrite(bytes.data(), 1, bytes.size(), fp) == bytes.size();
+  return fclose(fp) == 0 && ok;
+}
+
+}  // namespace
+
+TEST_F(EPDFBaiduLargeFileEmbedderTest, StreamingPngAndJpegSniffAndImport) {
+  ScopedTempDir tmp;
+  ASSERT_TRUE(tmp.IsValid());
+
+  const std::string rgb_png_path = tmp.Child("rgb_fast.png");
+  const std::string gray_png_path = tmp.Child("gray_fast.png");
+  const std::string rgba_png_path = tmp.Child("rgba_alpha.png");
+  const std::string corrupt_png_path = tmp.Child("corrupt.png");
+  const std::string big_app1_jpg_path = tmp.Child("big_app1.jpg");
+  const std::string base_pdf_path = tmp.Child("base.pdf");
+
+  const std::vector<uint8_t> rgb_png = BuildUncompressedPng(16, 12, 2, 11);
+  const std::vector<uint8_t> gray_png = BuildUncompressedPng(20, 10, 0, 29);
+  const std::vector<uint8_t> rgba_png = BuildUncompressedPng(14, 14, 6, 47);
+  std::vector<uint8_t> corrupt_png = rgb_png;
+  // Flip one byte in the first IDAT payload so CRC validation fails.
+  corrupt_png[8 + 4 + 4 + 13 + 4 + 8 + 4] ^= 0xff;
+
+  ASSERT_TRUE(WriteBytesToFile(rgb_png_path, rgb_png));
+  ASSERT_TRUE(WriteBytesToFile(gray_png_path, gray_png));
+  ASSERT_TRUE(WriteBytesToFile(rgba_png_path, rgba_png));
+  ASSERT_TRUE(WriteBytesToFile(corrupt_png_path, corrupt_png));
+
+  // Build JPEG with an inserted >64 KiB APP1 marker segment before SOF0.
+  const std::string mona_path = PathService::GetTestFilePath("mona_lisa.jpg");
+  ASSERT_FALSE(mona_path.empty());
+  const std::string mona_raw = ReadWholeFile(mona_path);
+  ASSERT_GT(mona_raw.size(), 100u);
+  ASSERT_EQ(static_cast<uint8_t>(mona_raw[0]), 0xff);
+  ASSERT_EQ(static_cast<uint8_t>(mona_raw[1]), 0xd8);
+  std::vector<uint8_t> big_app1_jpg;
+  big_app1_jpg.push_back(0xff);
+  big_app1_jpg.push_back(0xd8);
+  // Insert two 65,000-byte APP1 markers (total ~130 KiB before SOF0).
+  for (int m = 0; m < 2; ++m) {
+    big_app1_jpg.push_back(0xff);
+    big_app1_jpg.push_back(0xe1);
+    const uint16_t seg_len = 65000;
+    big_app1_jpg.push_back(static_cast<uint8_t>(seg_len >> 8));
+    big_app1_jpg.push_back(static_cast<uint8_t>(seg_len & 0xff));
+    big_app1_jpg.insert(big_app1_jpg.end(), seg_len - 2, 0xaa);
+  }
+  big_app1_jpg.insert(big_app1_jpg.end(), mona_raw.begin() + 2, mona_raw.end());
+  ASSERT_TRUE(WriteBytesToFile(big_app1_jpg_path, big_app1_jpg));
+
+  int mime = 0;
+  int w = 0;
+  int h = 0;
+  ASSERT_TRUE(EPDFBaidu_ImageSniffPath(rgb_png_path.c_str(), &mime, &w, &h));
+  EXPECT_EQ(1, mime);
+  EXPECT_EQ(16, w);
+  EXPECT_EQ(12, h);
+
+  ASSERT_TRUE(
+      EPDFBaidu_ImageSniffPath(big_app1_jpg_path.c_str(), &mime, &w, &h));
+  EXPECT_EQ(2, mime);
+  EXPECT_EQ(120, w);
+  EXPECT_EQ(120, h);
+
+  {
+    ScopedFPDFDocument doc(FPDF_CreateNewDocument());
+    ASSERT_TRUE(doc);
+    ScopedFPDFPage page(FPDFPage_New(doc.get(), 0, 200, 200));
+    ASSERT_TRUE(page);
+    EXPECT_TRUE(FPDFPage_GenerateContent(page.get()));
+    page.reset();
+    int save_status = 0;
+    ASSERT_TRUE(EPDFBaidu_SaveAsCopyToPathEx(
+        doc.get(), base_pdf_path.c_str(), FPDF_NO_INCREMENTAL, &save_status));
+  }
+
+  EPDF_BASE_DOCUMENT base =
+      EPDFBaidu_LoadBaseDocumentFromPath(base_pdf_path.c_str(), nullptr);
+  ASSERT_TRUE(base);
+  EPDFLayerOpenStatus open_status = EPDFLayerOpenStatus_kOpenFailed;
+  ScopedFPDFDocument layer(
+      EPDFLayer_OpenLayer(base, nullptr, nullptr, &open_status));
+  ASSERT_TRUE(layer);
+
+  // Corrupt PNG rejection must not create a temp file or mutate pages.
+  ASSERT_TRUE(EPDFLayer_BeginTransaction(layer.get()));
+  const std::string bad_tmp = tmp.Child("bad_img.tmp");
+  const int page_idx = 0;
+  int path_status = -1;
+  char sha_hex[65] = {};
+  EXPECT_FALSE(EPDFBaidu_PageSetDecorationsFromPath(
+      layer.get(), &page_idx, 1,
+      "{\"kind\":\"background\",\"asContent\":true,\"fit\":\"stretch\"}",
+      corrupt_png_path.c_str(), bad_tmp.c_str(), nullptr, sha_hex,
+      sizeof(sha_hex), &path_status));
+  EXPECT_NE(0, access(bad_tmp.c_str(), F_OK));
+  ASSERT_TRUE(EPDFLayer_AbortTransaction(layer.get()));
+
+  // Stream RGB PNG as full-bleed page content, plus Gray & RGBA & JPEG as
+  // stamp drawings, save combined PDF, and verify reopen renders non-empty.
+  ASSERT_TRUE(EPDFLayer_BeginTransaction(layer.get()));
+  const std::string bg_tmp = tmp.Child("bg.tmp");
+  ASSERT_TRUE(EPDFBaidu_PageSetDecorationsFromPath(
+      layer.get(), &page_idx, 1,
+      "{\"kind\":\"background\",\"asContent\":true,\"fit\":\"stretch\"}",
+      rgb_png_path.c_str(), bg_tmp.c_str(), nullptr, sha_hex, sizeof(sha_hex),
+      &path_status));
+  EXPECT_EQ(0, path_status);
+  EXPECT_EQ(0, access(bg_tmp.c_str(), F_OK));
+
+  const std::string gray_tmp = tmp.Child("gray.tmp");
+  const std::string rgba_tmp = tmp.Child("rgba.tmp");
+  const std::string rgba_smask_tmp = tmp.Child("rgba_smask.tmp");
+  const std::string jpg_tmp = tmp.Child("jpg.tmp");
+  int dw = 0;
+  int dh = 0;
+  EXPECT_GT(EPDFBaidu_DocImportImageDrawingFromPath(
+                layer.get(), gray_png_path.c_str(), gray_tmp.c_str(), nullptr,
+                &dw, &dh, sha_hex, sizeof(sha_hex), &path_status),
+            0u);
+  EXPECT_EQ(20, dw);
+  EXPECT_EQ(10, dh);
+
+  EXPECT_GT(EPDFBaidu_DocImportImageDrawingFromPath(
+                layer.get(), rgba_png_path.c_str(), rgba_tmp.c_str(),
+                rgba_smask_tmp.c_str(), &dw, &dh, sha_hex, sizeof(sha_hex),
+                &path_status),
+            0u);
+  EXPECT_EQ(14, dw);
+  EXPECT_EQ(14, dh);
+  EXPECT_EQ(0, access(rgba_smask_tmp.c_str(), F_OK));
+
+  EXPECT_GT(EPDFBaidu_DocImportImageDrawingFromPath(
+                layer.get(), big_app1_jpg_path.c_str(), jpg_tmp.c_str(),
+                nullptr, &dw, &dh, sha_hex, sizeof(sha_hex), &path_status),
+            0u);
+  EXPECT_EQ(120, dw);
+  EXPECT_EQ(120, dh);
+  ASSERT_TRUE(EPDFLayer_CommitTransaction(layer.get()));
+
+  const std::string saved_pdf = tmp.Child("saved_streamed.pdf");
+  int save_status = 0;
+  ASSERT_TRUE(EPDFBaidu_SaveAsCopyToPathEx(layer.get(), saved_pdf.c_str(),
+                                           FPDF_NO_INCREMENTAL, &save_status));
+
+  layer.reset();
+  EPDF_ReleaseBaseDocument(base);
+  // Temp files must be unlinked once the layer closes.
+  EXPECT_NE(0, access(bg_tmp.c_str(), F_OK));
+  EXPECT_NE(0, access(rgba_smask_tmp.c_str(), F_OK));
+  EXPECT_NE(0, access(jpg_tmp.c_str(), F_OK));
+
+  ScopedFPDFDocument reopened(FPDF_LoadDocument(saved_pdf.c_str(), nullptr));
+  ASSERT_TRUE(reopened);
+  EXPECT_EQ(1, FPDF_GetPageCount(reopened.get()));
+  ScopedFPDFPage rpage(FPDF_LoadPage(reopened.get(), 0));
+  ASSERT_TRUE(rpage);
+  ScopedFPDFBitmap bmp(FPDFBitmap_Create(64, 64, 0));
+  FPDFBitmap_FillRect(bmp.get(), 0, 0, 64, 64, 0xffffffff);
+  FPDF_RenderPageBitmap(bmp.get(), rpage.get(), 0, 0, 64, 64, 0, 0);
+  const uint8_t* pixels = static_cast<const uint8_t*>(FPDFBitmap_GetBuffer(bmp.get()));
+  bool has_non_white = false;
+  for (int i = 0; i < 64 * 64 * 4; i += 4) {
+    if (pixels[i] != 0xff || pixels[i + 1] != 0xff || pixels[i + 2] != 0xff) {
+      has_non_white = true;
+      break;
+    }
+  }
+  EXPECT_TRUE(has_non_white);
+}
+
+TEST_F(EPDFBaiduLargeFileEmbedderTest,
+       LargeImageCanonicalDigestAndLayerFileStreamUndo) {
+  ScopedTempDir tmp;
+  ASSERT_TRUE(tmp.IsValid());
+
+  // 160x160 RGB stored-block PNG => ~77 KiB compressed IDAT (> 64 KiB
+  // kLazyFileStreamThreshold) so it exercises large-stream digest & ref undo.
+  const std::string big_png_path = tmp.Child("over_64k_rgb.png");
+  const std::vector<uint8_t> big_png = BuildUncompressedPng(160, 160, 2, 5);
+  ASSERT_GT(big_png.size(), 70u * 1024u);
+  ASSERT_TRUE(WriteBytesToFile(big_png_path, big_png));
+
+  const std::string base_pdf_path = tmp.Child("undo_base.pdf");
+  {
+    ScopedFPDFDocument doc(FPDF_CreateNewDocument());
+    ASSERT_TRUE(doc);
+    ScopedFPDFPage page(FPDFPage_New(doc.get(), 0, 300, 300));
+    ASSERT_TRUE(page);
+    EXPECT_TRUE(FPDFPage_GenerateContent(page.get()));
+    page.reset();
+    int save_status = 0;
+    ASSERT_TRUE(EPDFBaidu_SaveAsCopyToPathEx(
+        doc.get(), base_pdf_path.c_str(), FPDF_NO_INCREMENTAL, &save_status));
+  }
+
+  EPDF_BASE_DOCUMENT base =
+      EPDFBaidu_LoadBaseDocumentFromPath(base_pdf_path.c_str(), nullptr);
+  ASSERT_TRUE(base);
+  EPDFLayerOpenStatus open_status = EPDFLayerOpenStatus_kOpenFailed;
+  ScopedFPDFDocument layer(
+      EPDFLayer_OpenLayer(base, nullptr, nullptr, &open_status));
+  ASSERT_TRUE(layer);
+  ASSERT_TRUE(EPDFBaidu_LayerSetRetainFileStreamReferences(layer.get(), true));
+
+  // Verify EPDFBaidu_DocDigestDictCanonicalSha256 matches exact bytes of
+  // EPDFDoc_ExportDictCanonicalToOwnedBuffer + suffix on small base page.
+  const uint32_t page0_obj = EPDFDoc_GetPageObjectNumberByIndex(layer.get(), 0);
+  ASSERT_GT(page0_obj, 0u);
+  char fast_hex0[65] = {};
+  ASSERT_TRUE(EPDFBaidu_DocDigestDictCanonicalSha256(
+      layer.get(), page0_obj, "Annots Contents Resources", "Parent",
+      "\nturn 0", fast_hex0, sizeof(fast_hex0)));
+  {
+    unsigned long csize = 0;
+    void* cbuf = EPDFDoc_ExportDictCanonicalToOwnedBuffer(
+        layer.get(), page0_obj, "Annots Contents Resources", "Parent", &csize);
+    ASSERT_TRUE(cbuf);
+    std::vector<uint8_t> combined(static_cast<const uint8_t*>(cbuf),
+                                  static_cast<const uint8_t*>(cbuf) + csize);
+    EPDF_FreeBuffer(cbuf);
+    const char suffix[] = "\nturn 0";
+    combined.insert(combined.end(), suffix, suffix + sizeof(suffix) - 1);
+    std::array<uint8_t, 32> raw_digest = {};
+    unsigned long digest_len = raw_digest.size();
+    ASSERT_TRUE(EPDF_DigestBuffer(combined.data(), combined.size(),
+                                  EPDF_DIGEST_SHA256, raw_digest.data(),
+                                  &digest_len));
+    ASSERT_EQ(digest_len, 32u);
+    char expected_hex[65] = {};
+    for (size_t i = 0; i < 32; ++i) {
+      snprintf(expected_hex + i * 2, 3, "%02x", raw_digest[i]);
+    }
+    EXPECT_STREQ(expected_hex, fast_hex0);
+  }
+
+  // Insert a new page and populate it from big_png_path.
+  ASSERT_TRUE(EPDFLayer_BeginTransaction(layer.get()));
+  {
+    ScopedFPDFPage img_page(FPDFPage_New(layer.get(), 1, 160, 160));
+    ASSERT_TRUE(img_page);
+  }
+  const uint32_t img_page_obj =
+      EPDFDoc_GetPageObjectNumberByIndex(layer.get(), 1);
+  ASSERT_GT(img_page_obj, 0u);
+  const int p1_idx = 1;
+  const std::string page_tmp = tmp.Child("big_page_stream.tmp");
+  int path_status = -1;
+  char sha_hex[65] = {};
+  ASSERT_TRUE(EPDFBaidu_PageSetDecorationsFromPath(
+      layer.get(), &p1_idx, 1,
+      "{\"kind\":\"background\",\"asContent\":true,\"fit\":\"stretch\"}",
+      big_png_path.c_str(), page_tmp.c_str(), nullptr, sha_hex,
+      sizeof(sha_hex), &path_status));
+  ASSERT_TRUE(EPDFLayer_CommitTransaction(layer.get()));
+
+  // Digest must reflect rotation suffix and stay invariant across save.
+  char p1_dig_before[65] = {};
+  char p1_dig_turn90[65] = {};
+  ASSERT_TRUE(EPDFBaidu_DocDigestDictCanonicalSha256(
+      layer.get(), img_page_obj, "Annots Contents Resources", "Parent",
+      "\nturn 0", p1_dig_before, sizeof(p1_dig_before)));
+  ASSERT_TRUE(EPDFBaidu_DocDigestDictCanonicalSha256(
+      layer.get(), img_page_obj, "Annots Contents Resources", "Parent",
+      "\nturn 90", p1_dig_turn90, sizeof(p1_dig_turn90)));
+  EXPECT_STRNE(p1_dig_before, p1_dig_turn90);
+
+  // Single-page and multi-page capture with >70 KiB stream must be < 4 KiB.
+  unsigned long cap_len = 0;
+  void* single_cap_buf =
+      EPDFPage_ExportRawToOwnedBuffer(layer.get(), img_page_obj, &cap_len);
+  ASSERT_TRUE(single_cap_buf);
+  EXPECT_LT(cap_len, 4096UL);
+  std::vector<uint8_t> single_cap(
+      static_cast<const uint8_t*>(single_cap_buf),
+      static_cast<const uint8_t*>(single_cap_buf) + cap_len);
+  EPDF_FreeBuffer(single_cap_buf);
+
+  unsigned long multi_len = 0;
+  void* multi_cap_buf = EPDFBaidu_PagesExportRawToOwnedBuffer(
+      layer.get(), &img_page_obj, 1, &multi_len);
+  ASSERT_TRUE(multi_cap_buf);
+  EXPECT_LT(multi_len, 4096UL);
+  std::vector<uint8_t> multi_cap(
+      static_cast<const uint8_t*>(multi_cap_buf),
+      static_cast<const uint8_t*>(multi_cap_buf) + multi_len);
+  EPDF_FreeBuffer(multi_cap_buf);
+
+  // Foreign / disabled-ref layer must reject /LayerFileStreams capture import.
+  {
+    ScopedFPDFDocument foreign_layer(
+        EPDFLayer_OpenLayer(base, nullptr, nullptr, &open_status));
+    ASSERT_TRUE(foreign_layer);
+    ASSERT_TRUE(EPDFLayer_BeginTransaction(foreign_layer.get()));
+    EXPECT_FALSE(EPDFPage_ImportRaw(foreign_layer.get(), single_cap.data(),
+                                    single_cap.size()));
+    ASSERT_TRUE(EPDFBaidu_LayerSetRetainFileStreamReferences(
+        foreign_layer.get(), true));
+    EXPECT_FALSE(EPDFPage_ImportRaw(foreign_layer.get(), single_cap.data(),
+                                    single_cap.size()));
+    ASSERT_TRUE(EPDFLayer_AbortTransaction(foreign_layer.get()));
+  }
+
+  // Delete page 1, save while undone, restore via EPDFPage_ImportRaw, save again.
+  ASSERT_TRUE(EPDFLayer_BeginTransaction(layer.get()));
+  ASSERT_TRUE(EPDFDoc_DeletePageByObjectNumber(layer.get(), img_page_obj));
+  ASSERT_TRUE(EPDFLayer_CommitTransaction(layer.get()));
+  EXPECT_EQ(1, FPDF_GetPageCount(layer.get()));
+
+  const std::string interim_pdf = tmp.Child("interim_undone.pdf");
+  int save_status = 0;
+  ASSERT_TRUE(EPDFBaidu_SaveAsCopyToPathEx(layer.get(), interim_pdf.c_str(),
+                                           FPDF_NO_INCREMENTAL, &save_status));
+
+  ASSERT_TRUE(EPDFLayer_BeginTransaction(layer.get()));
+  ASSERT_TRUE(
+      EPDFPage_ImportRaw(layer.get(), single_cap.data(), single_cap.size()));
+  ASSERT_TRUE(EPDFLayer_CommitTransaction(layer.get()));
+  EXPECT_EQ(2, FPDF_GetPageCount(layer.get()));
+
+  // Re-test multi-page import roundtrip too.
+  ASSERT_TRUE(EPDFLayer_BeginTransaction(layer.get()));
+  ASSERT_TRUE(EPDFDoc_DeletePageByObjectNumber(layer.get(), img_page_obj));
+  ASSERT_TRUE(EPDFLayer_CommitTransaction(layer.get()));
+  ASSERT_TRUE(EPDFLayer_BeginTransaction(layer.get()));
+  ASSERT_TRUE(
+      EPDFBaidu_PagesImportRaw(layer.get(), multi_cap.data(), multi_cap.size()));
+  ASSERT_TRUE(EPDFLayer_CommitTransaction(layer.get()));
+  EXPECT_EQ(2, FPDF_GetPageCount(layer.get()));
+
+  // Digest after restore matches before!
+  char p1_dig_after[65] = {};
+  ASSERT_TRUE(EPDFBaidu_DocDigestDictCanonicalSha256(
+      layer.get(), img_page_obj, "Annots Contents Resources", "Parent",
+      "\nturn 0", p1_dig_after, sizeof(p1_dig_after)));
+  EXPECT_STREQ(p1_dig_before, p1_dig_after);
+
+  // Also test >64 KiB stamp drawing + annot capture < 4 KiB + undo/redo!
+  const std::string stamp_tmp = tmp.Child("big_stamp_stream.tmp");
+  int dw = 0;
+  int dh = 0;
+  ASSERT_TRUE(EPDFLayer_BeginTransaction(layer.get()));
+  const uint32_t drawing_obj = EPDFBaidu_DocImportImageDrawingFromPath(
+      layer.get(), big_png_path.c_str(), stamp_tmp.c_str(), nullptr, &dw, &dh,
+      sha_hex, sizeof(sha_hex), &path_status);
+  ASSERT_GT(drawing_obj, 0u);
+  {
+    ScopedFPDFPage page0(FPDF_LoadPage(layer.get(), 0));
+    ASSERT_TRUE(page0);
+    ScopedFPDFAnnotation stamp(FPDFPage_CreateAnnot(page0.get(), FPDF_ANNOT_STAMP));
+    ASSERT_TRUE(stamp);
+    FS_RECTF rect{20.0f, 180.0f, 180.0f, 20.0f};
+    ASSERT_TRUE(EPDFAnnot_SetRect(stamp.get(), &rect));
+    ASSERT_TRUE(
+        EPDFAnnot_SetDrawing(stamp.get(), drawing_obj, EPDF_STAMP_FIT_CONTAIN));
+  }
+  ASSERT_TRUE(EPDFLayer_CommitTransaction(layer.get()));
+
+  unsigned long annot_cap_len = 0;
+  const int annot_idx = 0;
+  void* annot_cap_buf = EPDFPage_ExportAnnotsRawToOwnedBuffer(
+      layer.get(), 0, &annot_idx, 1, &annot_cap_len);
+  ASSERT_TRUE(annot_cap_buf);
+  EXPECT_LT(annot_cap_len, 4096UL);
+  std::vector<uint8_t> annot_cap(
+      static_cast<const uint8_t*>(annot_cap_buf),
+      static_cast<const uint8_t*>(annot_cap_buf) + annot_cap_len);
+  EPDF_FreeBuffer(annot_cap_buf);
+
+  ASSERT_TRUE(EPDFLayer_BeginTransaction(layer.get()));
+  {
+    ScopedFPDFPage page0(FPDF_LoadPage(layer.get(), 0));
+    ASSERT_TRUE(page0);
+    EXPECT_TRUE(FPDFPage_RemoveAnnot(page0.get(), 0));
+  }
+  ASSERT_TRUE(EPDFLayer_CommitTransaction(layer.get()));
+  ASSERT_TRUE(EPDFLayer_BeginTransaction(layer.get()));
+  ASSERT_TRUE(EPDFPage_ImportAnnotsRaw(layer.get(), 0, annot_cap.data(),
+                                       annot_cap.size()));
+  ASSERT_TRUE(EPDFLayer_CommitTransaction(layer.get()));
+
+  const std::string final_pdf = tmp.Child("final_restored.pdf");
+  ASSERT_TRUE(EPDFBaidu_SaveAsCopyToPathEx(layer.get(), final_pdf.c_str(),
+                                           FPDF_NO_INCREMENTAL, &save_status));
+
+  layer.reset();
+  EPDF_ReleaseBaseDocument(base);
+
+  ScopedFPDFDocument reopened(FPDF_LoadDocument(final_pdf.c_str(), nullptr));
+  ASSERT_TRUE(reopened);
+  EXPECT_EQ(2, FPDF_GetPageCount(reopened.get()));
+  ScopedFPDFPage page1(FPDF_LoadPage(reopened.get(), 1));
+  ASSERT_TRUE(page1);
+  ScopedFPDFBitmap bmp(FPDFBitmap_Create(64, 64, 0));
+  FPDFBitmap_FillRect(bmp.get(), 0, 0, 64, 64, 0xffffffff);
+  FPDF_RenderPageBitmap(bmp.get(), page1.get(), 0, 0, 64, 64, 0, 0);
+  const uint8_t* pixels = static_cast<const uint8_t*>(FPDFBitmap_GetBuffer(bmp.get()));
+  bool has_non_white = false;
+  for (int i = 0; i < 64 * 64 * 4; i += 4) {
+    if (pixels[i] != 0xff || pixels[i + 1] != 0xff || pixels[i + 2] != 0xff) {
+      has_non_white = true;
+      break;
+    }
+  }
+  EXPECT_TRUE(has_non_white);
 }
 
 #endif  // defined(ARCH_CPU_64_BITS) && BUILDFLAG(IS_POSIX)
