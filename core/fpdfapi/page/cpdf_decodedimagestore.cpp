@@ -8,10 +8,12 @@
 #include <utility>
 
 #include "core/fpdfapi/page/cpdf_image.h"
+#include "core/fpdfapi/parser/cpdf_array.h"
 #include "core/fpdfapi/parser/cpdf_dictionary.h"
 #include "core/fpdfapi/parser/cpdf_stream.h"
 #include "core/fxcrt/check.h"
 #include "core/fxcrt/epdf_tls.h"
+#include "core/fxcrt/fx_stream.h"
 #include "core/fxge/dib/cfx_dibbase.h"
 
 namespace {
@@ -130,13 +132,40 @@ std::optional<CPDF_DecodedImageStore::Decoded> CPDF_DecodedImageStore::Find(
   if (it == index_.end()) {
     it = index_.find(Slot(key, levels_to_skip));
   }
-  // EmbedPDF(baidu-streaming-image-undo): reuse any higher-resolution stored
-  // decode (`s < levels_to_skip`) when rendering smaller sizes/thumbnails.
+  // EmbedPDF(baidu-streaming-image-undo): reuse higher-resolution stored
+  // mips (`s < levels_to_skip`) only for large file-backed / self-contained
+  // FlateDecode image streams; keep exact level matching for DCT/JPX.
   if (it == index_.end() && levels_to_skip > 0) {
-    for (int s = static_cast<int>(levels_to_skip) - 1; s >= 0; --s) {
-      it = index_.find(Slot(key, static_cast<uint8_t>(s)));
-      if (it != index_.end()) {
-        break;
+    const CPDF_Stream* stream = key.stream();
+    bool allow_flate_mip_reuse = false;
+    if (stream && stream->IsFileBased()) {
+      RetainPtr<IFX_SeekableReadStream> view = stream->BackingView();
+      const bool large_or_self_contained =
+          (view && view->IsSelfContained()) ||
+          stream->GetRawSize() > 4 * 1024 * 1024;
+      if (large_or_self_contained) {
+        RetainPtr<const CPDF_Dictionary> dict = stream->GetDict();
+        RetainPtr<const CPDF_Object> filter_obj =
+            dict ? dict->GetDirectObjectFor("Filter") : nullptr;
+        ByteString filter_name;
+        if (filter_obj) {
+          if (const CPDF_Array* arr = filter_obj->AsArray();
+              arr && arr->size() == 1) {
+            filter_name = arr->GetByteStringAt(0);
+          } else {
+            filter_name = filter_obj->GetString();
+          }
+        }
+        allow_flate_mip_reuse =
+            (filter_name == "FlateDecode" || filter_name == "Fl");
+      }
+    }
+    if (allow_flate_mip_reuse) {
+      for (int s = static_cast<int>(levels_to_skip) - 1; s >= 0; --s) {
+        it = index_.find(Slot(key, static_cast<uint8_t>(s)));
+        if (it != index_.end()) {
+          break;
+        }
       }
     }
   }

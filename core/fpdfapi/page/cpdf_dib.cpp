@@ -676,23 +676,26 @@ CPDF_DIB::LoadState CPDF_DIB::CreateDecoder(uint8_t resolution_levels_to_skip) {
   if (decoder == "CCITTFaxDecode") {
     decoder_ = CreateFaxDecoder(src_span, GetWidth(), GetHeight(), pParams);
   } else if (decoder == "FlateDecode") {
-    // EmbedPDF(baidu-streaming-image-undo): PreviewMip / downsampled large Flate decode.
+    // EmbedPDF(baidu-streaming-image-undo): PreviewMip / downsampled large Flate
+    // decode only applies to self-contained temporary image streams
+    // (SelfDeletingFileStream) here; larger file streams (>4 MiB) use the
+    // streaming file decoder branch above.
+    RetainPtr<IFX_SeekableReadStream> view = stream_->BackingView();
+    const bool is_self_contained = view && view->IsSelfContained();
     const bool can_downsample =
-        bpc_ == 8 && !image_mask_ && !color_key_ &&
+        is_self_contained && bpc_ == 8 && !image_mask_ && !color_key_ &&
         (components_ == 1 || components_ == 3);
     if (can_downsample && resolution_levels_to_skip > 0) {
-      if (RetainPtr<IFX_SeekableReadStream> view = stream_->BackingView()) {
-        const IFX_SeekableReadStream::PreviewMip* mip = view->GetPreviewMip();
-        if (mip && mip->channels == components_ &&
-            resolution_levels_to_skip >= mip->skip_levels &&
-            mip->width > 0 && mip->height > 0) {
-          decoder_ = std::make_unique<PreviewMipScanlineDecoder>(mip);
-          SetWidth(decoder_->GetWidth());
-          SetHeight(decoder_->GetHeight());
-          resolution_levels_to_skip_ = mip->skip_levels;
-          skips_resolution_levels_ = true;
-          return LoadState::kSuccess;
-        }
+      const IFX_SeekableReadStream::PreviewMip* mip = view->GetPreviewMip();
+      if (mip && mip->channels == components_ &&
+          resolution_levels_to_skip >= mip->skip_levels && mip->width > 0 &&
+          mip->height > 0) {
+        decoder_ = std::make_unique<PreviewMipScanlineDecoder>(mip);
+        SetWidth(decoder_->GetWidth());
+        SetHeight(decoder_->GetHeight());
+        resolution_levels_to_skip_ = mip->skip_levels;
+        skips_resolution_levels_ = true;
+        return LoadState::kSuccess;
       }
     }
     decoder_ = CreateFlateDecoder(src_span, GetWidth(), GetHeight(),
@@ -1108,17 +1111,43 @@ CPDF_DIB::LoadState CPDF_DIB::StartLoadMask() {
     dict->SetNewFor<CPDF_Number>("Height", jpx_inline_data_.height);
     dict->SetNewFor<CPDF_Number>("BitsPerComponent", 8);
 
-    // EmbedPDF(baidu-streaming-image-undo): forward required size to mask for downsampling.
+    // EmbedPDF(baidu-streaming-image-undo): keep inline JPX soft mask full-res.
     return StartLoadMaskDIB(
         pdfium::MakeRetain<CPDF_Stream>(jpx_inline_data_.data, std::move(dict)),
-        max_size_required_);
+        CFX_Size());
   }
+
+  // EmbedPDF(baidu-streaming-image-undo): only propagate required max size to
+  // large file-backed / self-contained soft masks (>= 32 MiB decoded); small
+  // and standard PDF masks stay full resolution.
+  auto mask_max_size_for = [this](const CPDF_Stream* m) -> CFX_Size {
+    if (!m || !m->IsFileBased()) {
+      return CFX_Size();
+    }
+    RetainPtr<IFX_SeekableReadStream> mask_view = m->BackingView();
+    const bool large_or_self_contained =
+        (mask_view && mask_view->IsSelfContained()) ||
+        m->GetRawSize() > 4 * 1024 * 1024;
+    if (!large_or_self_contained) {
+      return CFX_Size();
+    }
+    RetainPtr<const CPDF_Dictionary> mdict = m->GetDict();
+    const uint64_t w =
+        mdict ? static_cast<uint64_t>(std::max(0, mdict->GetIntegerFor("Width")))
+              : 0;
+    const uint64_t h =
+        mdict ? static_cast<uint64_t>(std::max(0, mdict->GetIntegerFor("Height")))
+              : 0;
+    if (w == 0 || h == 0 || w * h < 32ULL * 1024ULL * 1024ULL) {
+      return CFX_Size();
+    }
+    return max_size_required_;
+  };
 
   RetainPtr<const CPDF_Stream> mask(dict_->GetStreamFor("SMask"));
   if (!mask) {
     mask = ToStream(dict_->GetDirectObjectFor("Mask"));
-    // EmbedPDF(baidu-streaming-image-undo): forward required size to mask.
-    return mask ? StartLoadMaskDIB(std::move(mask), max_size_required_)
+    return mask ? StartLoadMaskDIB(mask, mask_max_size_for(mask.Get()))
                 : LoadState::kSuccess;
   }
 
@@ -1133,8 +1162,8 @@ CPDF_DIB::LoadState CPDF_DIB::StartLoadMask() {
         ArgbEncode(0, FXSYS_roundf(rgb.red * 255),
                    FXSYS_roundf(rgb.green * 255), FXSYS_roundf(rgb.blue * 255));
   }
-  // EmbedPDF(baidu-streaming-image-undo): forward required size to mask.
-  return StartLoadMaskDIB(std::move(mask), max_size_required_);
+  // EmbedPDF(baidu-streaming-image-undo): apply guarded mask max size.
+  return StartLoadMaskDIB(mask, mask_max_size_for(mask.Get()));
 }
 
 CPDF_DIB::LoadState CPDF_DIB::ContinueLoadMaskDIB(PauseIndicatorIface* pPause) {

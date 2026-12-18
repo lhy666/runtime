@@ -367,8 +367,12 @@ void CPDF_PageImageCache::Entry::ContinueGetCachedBitmap(
   std::optional<uint8_t> levels_skipped;
   if (dib->SkipsResolutionLevels()) {
     levels_skipped = dib->resolution_levels_to_skip();
-    // EmbedPDF(baidu-streaming-image-undo): keep decodes at or above requested resolution (`levels_skipped <= store_levels_`).
-    if (levels_skipped.value() > store_levels_) {
+    // EmbedPDF(baidu-streaming-image-undo): allow downsampled large Flate mips
+    // with `levels_skipped <= store_levels_`; keep exact level match for DCT/JPX.
+    const bool level_mismatch = dib->downsampled_flate()
+                                    ? (levels_skipped.value() > store_levels_)
+                                    : (levels_skipped.value() != store_levels_);
+    if (level_mismatch) {
       store_key.reset();
     }
   }

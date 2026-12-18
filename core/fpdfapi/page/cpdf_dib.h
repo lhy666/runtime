@@ -71,6 +71,8 @@ class CPDF_DIB final : public CFX_DIBBase {
   uint8_t resolution_levels_to_skip() const {
     return resolution_levels_to_skip_;
   }
+  // EmbedPDF(baidu-streaming-image-undo): true when Flate decode downsampled.
+  bool downsampled_flate() const { return skips_resolution_levels_; }
 
   bool Load();
   LoadState StartLoadDIBBase(bool bHasMask,
