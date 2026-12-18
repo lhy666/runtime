@@ -681,9 +681,9 @@ CPDF_DIB::LoadState CPDF_DIB::CreateDecoder(uint8_t resolution_levels_to_skip) {
     // (SelfDeletingFileStream) here; larger file streams (>4 MiB) use the
     // streaming file decoder branch above.
     RetainPtr<IFX_SeekableReadStream> view = stream_->BackingView();
-    const bool is_self_contained = view && view->IsSelfContained();
+    const bool is_temp_image = view && view->IsTemporaryImageStream();
     const bool can_downsample =
-        is_self_contained && bpc_ == 8 && !image_mask_ && !color_key_ &&
+        is_temp_image && bpc_ == 8 && !image_mask_ && !color_key_ &&
         (components_ == 1 || components_ == 3);
     if (can_downsample && resolution_levels_to_skip > 0) {
       const IFX_SeekableReadStream::PreviewMip* mip = view->GetPreviewMip();
@@ -1073,7 +1073,7 @@ bool CPDF_DIB::LoadInternal(const CPDF_Dictionary* pFormResources,
   if (stream_->IsFileBased() && stream_->GetRawSize() > kStreamingFlateMinBytes) {
     RetainPtr<IFX_SeekableReadStream> view = stream_->BackingView();
     const bool safe_unencrypted_view =
-        (view && view->IsSelfContained()) ||
+        (view && view->IsTemporaryImageStream()) ||
         (!document_ || !document_->GetParser() ||
          !document_->GetParser()->GetEncryptDict());
     if (safe_unencrypted_view) {
@@ -1125,10 +1125,10 @@ CPDF_DIB::LoadState CPDF_DIB::StartLoadMask() {
       return CFX_Size();
     }
     RetainPtr<IFX_SeekableReadStream> mask_view = m->BackingView();
-    const bool large_or_self_contained =
-        (mask_view && mask_view->IsSelfContained()) ||
+    const bool large_or_temp_image =
+        (mask_view && mask_view->IsTemporaryImageStream()) ||
         m->GetRawSize() > 4 * 1024 * 1024;
-    if (!large_or_self_contained) {
+    if (!large_or_temp_image) {
       return CFX_Size();
     }
     RetainPtr<const CPDF_Dictionary> mdict = m->GetDict();

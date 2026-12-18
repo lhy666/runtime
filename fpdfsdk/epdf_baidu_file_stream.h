@@ -223,6 +223,8 @@ class SelfDeletingFileStream final : public IFX_SeekableReadStream {
     return preview_mip_.get();
   }
 
+  bool IsTemporaryImageStream() const override { return true; }
+
   void SetPreviewMip(std::unique_ptr<PreviewMip> mip) {
     preview_mip_ = std::move(mip);
   }

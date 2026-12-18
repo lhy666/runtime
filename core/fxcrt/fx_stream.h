@@ -92,6 +92,8 @@ class IFX_SeekableReadStream : virtual public Retainable,
     std::vector<uint8_t> pixels;
   };
   virtual const PreviewMip* GetPreviewMip() const { return nullptr; }
+  // EmbedPDF(baidu-streaming-image-undo): true only for SelfDeletingFileStream.
+  virtual bool IsTemporaryImageStream() const { return false; }
 };
 
 class IFX_SeekableStream : public IFX_SeekableReadStream,

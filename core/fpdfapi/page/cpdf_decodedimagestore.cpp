@@ -140,10 +140,10 @@ std::optional<CPDF_DecodedImageStore::Decoded> CPDF_DecodedImageStore::Find(
     bool allow_flate_mip_reuse = false;
     if (stream && stream->IsFileBased()) {
       RetainPtr<IFX_SeekableReadStream> view = stream->BackingView();
-      const bool large_or_self_contained =
-          (view && view->IsSelfContained()) ||
+      const bool large_or_temp_image =
+          (view && view->IsTemporaryImageStream()) ||
           stream->GetRawSize() > 4 * 1024 * 1024;
-      if (large_or_self_contained) {
+      if (large_or_temp_image) {
         RetainPtr<const CPDF_Dictionary> dict = stream->GetDict();
         RetainPtr<const CPDF_Object> filter_obj =
             dict ? dict->GetDirectObjectFor("Filter") : nullptr;
