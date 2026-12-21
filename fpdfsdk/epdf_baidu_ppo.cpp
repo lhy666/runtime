@@ -8,6 +8,8 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <functional>
+#include <limits>
 #include <map>
 #include <optional>
 #include <set>
@@ -19,6 +21,7 @@
 #include "core/fpdfapi/edit/cpdf_stringarchivestream.h"
 #include "core/fpdfapi/page/cpdf_page.h"
 #include "core/fpdfapi/parser/cpdf_array.h"
+#include "core/fpdfapi/parser/cpdf_base_document.h"
 #include "core/fpdfapi/parser/cpdf_dictionary.h"
 #include "core/fpdfapi/parser/cpdf_document.h"
 #include "core/fpdfapi/parser/cpdf_document_view_scope.h"
@@ -33,6 +36,7 @@
 #include "core/fpdfdoc/cpdf_nametree.h"
 #include "core/fxcrt/bytestring.h"
 #include "core/fxcrt/data_vector.h"
+#include "core/fxcrt/fx_stream.h"
 #include "core/fxcrt/fx_string_wrappers.h"
 #include "core/fxcrt/retain_ptr.h"
 #include "core/fxcrt/span.h"
@@ -80,13 +84,14 @@ bool IsImmutableDeduplicableStream(const CPDF_Stream* stream) {
   return dict->KeyExist("Length1") || dict->KeyExist("N");
 }
 
-ByteString ComputeStreamFingerprint(const CPDF_Stream* stream) {
+// Canonical sorted dict keys (excluding /Length which stays consistent with
+// stored raw bytes) so identical streams with matching filters dedup safely.
+// Empty when |stream| has no dictionary.
+ByteString StreamHeaderKey(const CPDF_Stream* stream) {
   RetainPtr<const CPDF_Dictionary> dict = stream->GetDict();
   if (!dict) {
     return {};
   }
-  // Canonical sorted dict keys (excluding /Length which stays consistent with
-  // stored raw bytes) so identical streams with matching filters dedup safely.
   std::vector<ByteString> keys;
   {
     CPDF_DictionaryLocker locker(dict);
@@ -117,11 +122,23 @@ ByteString ComputeStreamFingerprint(const CPDF_Stream* stream) {
     }
     archive.WriteString(";");
   }
+  archive.WriteString("#");
+  archive.WriteString(ByteString::FormatInteger(
+                          static_cast<int>(std::min<size_t>(
+                              stream->GetRawSize(),
+                              static_cast<size_t>(std::numeric_limits<int>::max()))))
+                          .AsStringView());
+  return ByteString(header);
+}
 
+ByteString ComputeStreamFingerprint(const CPDF_Stream* stream,
+                                    const ByteString& header_key) {
+  if (header_key.IsEmpty()) {
+    return {};
+  }
   CryptSha2Context ctx;
   CryptSha256Start(&ctx);
-  const auto header_bytes = header.str();
-  CryptSha256Update(&ctx, pdfium::as_byte_span(header_bytes));
+  CryptSha256Update(&ctx, header_key.unsigned_span());
   static constexpr uint8_t kSep = 0;
   CryptSha256Update(&ctx, pdfium::span_from_ref(kSep));
 
@@ -136,6 +153,14 @@ ByteString ComputeStreamFingerprint(const CPDF_Stream* stream) {
   std::array<uint8_t, 32> digest = {};
   CryptSha256Finish(&ctx, digest);
   return ByteString(ByteStringView(pdfium::as_chars(pdfium::span(digest))));
+}
+
+// The read-only view a file-backed stream reads its bytes through, or null.
+// Two streams sharing one view (a copy shares its source's) hold the same
+// bytes, so they can be matched without reading them.
+const IFX_SeekableReadStream* SharedViewOf(const CPDF_Stream* stream) {
+  RetainPtr<IFX_SeekableReadStream> view = stream->BackingView();
+  return view.Get();
 }
 
 RetainPtr<CPDF_Array> RemapDestArray(const CPDF_Array* src_dest,
@@ -619,94 +644,207 @@ EPDFBaidu_PageGenerateContentCow(FPDF_DOCUMENT document, FPDF_PAGE page) {
   return ok;
 }
 
-FPDF_EXPORT FPDF_BOOL FPDF_CALLCONV
-EPDFBaidu_ImportPagesDetached(FPDF_DOCUMENT dest_doc,
-                              FPDF_DOCUMENT src_doc,
-                              const int* page_indices,
-                              unsigned long length,
-                              int index,
-                              const uint32_t* page_objnums) {
-  CPDF_Document* dest = CPDFDocumentFromFPDFDocument(dest_doc);
-  CPDF_Document* src = CPDFDocumentFromFPDFDocument(src_doc);
-  if (!dest || !src || dest == src || (page_indices && length == 0)) {
-    return 0;
-  }
+namespace {
 
-  const uint32_t max_obj_before = dest->GetLastObjNum();
-  std::map<uint32_t, uint32_t> object_map;
-  if (!epdf::ImportPagesWithMap(dest, src, page_indices, length, index,
-                                page_objnums, &object_map)) {
-    return 0;
-  }
+// Streams above this size are matched only by a shared view, never by
+// reading and hashing their bytes: duplicating a large image costs no I/O
+// when it is the same view, and hashing gigabytes to find a match elsewhere
+// would cost more than the bytes it saves.
+constexpr size_t kContentDedupMaxBytes = 16 * 1024 * 1024;
 
-  // Open a view over src for reading /Outlines, /Dests, /OCProperties, while
-  // dest writes directly into its open transaction / document.
-  std::map<uint32_t, uint32_t> page_map;
-  {
-    CPDF_DocumentViewScope src_view(src);
-    for (const auto& [src_num, dest_num] : object_map) {
-      RetainPtr<const CPDF_Object> obj = dest->GetOrParseIndirectObject(dest_num);
-      const CPDF_Dictionary* dict = obj ? obj->AsDictionary() : nullptr;
-      if (dict && dict->GetNameFor("Type") == "Page") {
-        page_map[src_num] = dest_num;
+// Resident stream objects of |doc| (parsed already, nothing parsed here): a
+// layer's own objects and the objects its base has cached. Each is reported
+// as the layer resolves it.
+void ForEachResidentStream(
+    CPDF_Document* doc,
+    uint32_t max_objnum,
+    const std::function<void(uint32_t, const CPDF_Stream*)>& visit) {
+  std::set<uint32_t> seen;
+  auto report = [&](uint32_t objnum) {
+    if (objnum == 0 || objnum > max_objnum || !seen.insert(objnum).second) {
+      return;
+    }
+    RetainPtr<const CPDF_Object> obj = doc->GetIndirectObject(objnum);
+    if (const CPDF_Stream* stream = obj ? obj->AsStream() : nullptr) {
+      visit(objnum, stream);
+    }
+  };
+  for (const auto& [objnum, obj] : *doc) {
+    report(objnum);
+  }
+  if (CPDF_LayerDocument* layer = CPDF_LayerDocument::FromDocument(doc)) {
+    if (CPDF_BaseDocument* base = layer->GetBaseDocument()) {
+      for (const auto& [objnum, obj] : *base) {
+        report(objnum);
       }
     }
-    MigrateNamedDests(src, dest, page_map);
-    MigrateOutlines(src, dest, page_map);
-    MigrateOCProperties(src, dest, object_map);
   }
+}
 
-  // Build fingerprint index of existing immutable streams in dest.
-  std::map<ByteString, uint32_t> stream_fingerprints;
-  for (uint32_t obj_num = 1; obj_num <= max_obj_before; ++obj_num) {
-    RetainPtr<const CPDF_Object> obj = dest->GetOrParseIndirectObject(obj_num);
+// Deduplicates immutable streams among |candidate_objs| (new in |dest|)
+// against each other and against streams |dest| already holds in memory,
+// filling |dedup_remap| (duplicate -> kept). Matching is by shared view
+// first (no I/O), then by content hash for streams up to
+// kContentDedupMaxBytes whose header and size match another stream's.
+void FindDuplicateStreams(CPDF_Document* dest,
+                          uint32_t max_obj_before,
+                          const std::vector<uint32_t>& candidate_objs,
+                          std::map<uint32_t, uint32_t>* dedup_remap) {
+  struct Candidate {
+    uint32_t objnum;
+    RetainPtr<const CPDF_Stream> stream;
+    ByteString header;
+  };
+  std::vector<Candidate> candidates;
+  std::set<ByteString> candidate_headers;
+  for (uint32_t obj_num : candidate_objs) {
+    RetainPtr<const CPDF_Object> obj = dest->GetIndirectObject(obj_num);
     const CPDF_Stream* stream = obj ? obj->AsStream() : nullptr;
     if (!IsImmutableDeduplicableStream(stream)) {
       continue;
     }
-    const ByteString fp = ComputeStreamFingerprint(stream);
-    if (!fp.IsEmpty()) {
-      stream_fingerprints.try_emplace(fp, obj_num);
+    ByteString header = StreamHeaderKey(stream);
+    if (header.IsEmpty()) {
+      continue;
     }
+    candidate_headers.insert(header);
+    candidates.push_back({obj_num, pdfium::WrapRetain(stream), header});
+  }
+  if (candidates.empty()) {
+    return;
   }
 
-  // Materialize all newly created streams into memory-owned buffers so src can
-  // close immediately, and detect duplicate immutable streams (fonts/images).
-  std::map<uint32_t, uint32_t> dedup_remap;
+  // Index the resident streams of |dest| whose header matches a candidate.
+  std::map<std::pair<const IFX_SeekableReadStream*, ByteString>, uint32_t>
+      by_view;
+  std::map<ByteString, std::vector<std::pair<uint32_t, RetainPtr<const CPDF_Stream>>>>
+      by_header;
+  ForEachResidentStream(
+      dest, max_obj_before, [&](uint32_t objnum, const CPDF_Stream* stream) {
+        if (!IsImmutableDeduplicableStream(stream)) {
+          return;
+        }
+        ByteString header = StreamHeaderKey(stream);
+        if (!candidate_headers.contains(header)) {
+          return;
+        }
+        if (const IFX_SeekableReadStream* view = SharedViewOf(stream)) {
+          by_view.try_emplace({view, header}, objnum);
+        }
+        by_header[header].emplace_back(objnum, pdfium::WrapRetain(stream));
+      });
+  std::map<ByteString, size_t> header_counts;
+  for (const auto& [header, members] : by_header) {
+    header_counts[header] += members.size();
+  }
+  for (const Candidate& candidate : candidates) {
+    ++header_counts[candidate.header];
+  }
+
+  std::map<ByteString, uint32_t> by_content;
+  std::set<ByteString> hashed_headers;
+  auto hash_dest_header = [&](const ByteString& header) {
+    if (!hashed_headers.insert(header).second) {
+      return;
+    }
+    auto it = by_header.find(header);
+    if (it == by_header.end()) {
+      return;
+    }
+    for (const auto& [objnum, stream] : it->second) {
+      if (stream->GetRawSize() > kContentDedupMaxBytes) {
+        continue;
+      }
+      const ByteString fp = ComputeStreamFingerprint(stream.Get(), header);
+      if (!fp.IsEmpty()) {
+        by_content.try_emplace(fp, objnum);
+      }
+    }
+  };
+
+  for (const Candidate& candidate : candidates) {
+    if (const IFX_SeekableReadStream* view = SharedViewOf(candidate.stream.Get())) {
+      auto [it, inserted] =
+          by_view.try_emplace({view, candidate.header}, candidate.objnum);
+      if (!inserted && it->second != candidate.objnum) {
+        (*dedup_remap)[candidate.objnum] = it->second;
+        continue;
+      }
+    }
+    if (header_counts[candidate.header] < 2 ||
+        candidate.stream->GetRawSize() > kContentDedupMaxBytes) {
+      continue;
+    }
+    hash_dest_header(candidate.header);
+    const ByteString fp =
+        ComputeStreamFingerprint(candidate.stream.Get(), candidate.header);
+    if (fp.IsEmpty()) {
+      continue;
+    }
+    auto [it, inserted] = by_content.try_emplace(fp, candidate.objnum);
+    if (!inserted && it->second != candidate.objnum) {
+      (*dedup_remap)[candidate.objnum] = it->second;
+    }
+  }
+}
+
+// Objects new in |dest| since |max_obj_before|, plus the copied pages that
+// took chosen numbers at or below it.
+std::vector<uint32_t> NewObjectsOf(CPDF_Document* dest,
+                                   uint32_t max_obj_before,
+                                   const std::map<uint32_t, uint32_t>& page_map) {
+  std::vector<uint32_t> objs;
   const uint32_t max_obj_after = dest->GetLastObjNum();
-  std::vector<uint32_t> candidate_objs;
   for (uint32_t obj_num = max_obj_before + 1; obj_num <= max_obj_after;
        ++obj_num) {
-    candidate_objs.push_back(obj_num);
+    objs.push_back(obj_num);
   }
   for (const auto& [src_num, dest_num] : page_map) {
     if (dest_num <= max_obj_before) {
-      candidate_objs.push_back(dest_num);
+      objs.push_back(dest_num);
     }
   }
+  return objs;
+}
 
-  for (uint32_t obj_num : candidate_objs) {
-    RetainPtr<CPDF_Object> mutable_obj = dest->GetMutableIndirectObject(obj_num);
-    CPDF_Stream* stream = mutable_obj ? mutable_obj->AsMutableStream() : nullptr;
-    if (!stream) {
-      continue;
-    }
-    if (!stream->IsMemoryBased()) {
-      stream->TakeData(stream->ReadAllRawData());
-    }
-    if (IsImmutableDeduplicableStream(stream)) {
-      const ByteString fp = ComputeStreamFingerprint(stream);
-      if (!fp.IsEmpty()) {
-        auto [it, inserted] = stream_fingerprints.try_emplace(fp, obj_num);
-        if (!inserted && it->second != obj_num) {
-          dedup_remap[obj_num] = it->second;
-        }
-      }
+// Copies |src|'s pages into |dest| sharing stream views, then carries over
+// the outlines, named destinations and optional content that target them.
+// Fills |object_map| and |page_map|; returns false when the import fails.
+bool ImportPagesSharing(CPDF_Document* dest,
+                        CPDF_Document* src,
+                        const int* page_indices,
+                        unsigned long length,
+                        int index,
+                        const uint32_t* page_objnums,
+                        std::map<uint32_t, uint32_t>* object_map,
+                        std::map<uint32_t, uint32_t>* page_map) {
+  if (!epdf::ImportPagesWithMap(dest, src, page_indices, length, index,
+                                page_objnums, object_map,
+                                /*share_stream_storage=*/true)) {
+    return false;
+  }
+  // Open a view over src for reading /Outlines, /Dests, /OCProperties, while
+  // dest writes directly into its open transaction / document.
+  CPDF_DocumentViewScope src_view(src);
+  for (const auto& [src_num, dest_num] : *object_map) {
+    RetainPtr<const CPDF_Object> obj = dest->GetOrParseIndirectObject(dest_num);
+    const CPDF_Dictionary* dict = obj ? obj->AsDictionary() : nullptr;
+    if (dict && dict->GetNameFor("Type") == "Page") {
+      (*page_map)[src_num] = dest_num;
     }
   }
+  MigrateNamedDests(src, dest, *page_map);
+  MigrateOutlines(src, dest, *page_map);
+  MigrateOCProperties(src, dest, *object_map);
+  return true;
+}
 
-  // Scrub any cross-document CPDF_References (UnownedPtr to src) and rewrite
-  // references to deduplicated streams.
+// Scrub any cross-document CPDF_References (UnownedPtr to src) and rewrite
+// references to deduplicated streams.
+void ScrubImported(CPDF_Document* dest,
+                   const std::vector<uint32_t>& candidate_objs,
+                   const std::map<uint32_t, uint32_t>& object_map,
+                   const std::map<uint32_t, uint32_t>& dedup_remap) {
   std::set<const CPDF_Object*> visited;
   for (uint32_t obj_num : candidate_objs) {
     if (dedup_remap.contains(obj_num)) {
@@ -725,6 +863,55 @@ EPDFBaidu_ImportPagesDetached(FPDF_DOCUMENT dest_doc,
   for (const auto& [dup_num, kept_num] : dedup_remap) {
     dest->DeleteIndirectObject(dup_num);
   }
+}
+
+}  // namespace
+
+FPDF_EXPORT FPDF_BOOL FPDF_CALLCONV
+EPDFBaidu_ImportPagesDetached(FPDF_DOCUMENT dest_doc,
+                              FPDF_DOCUMENT src_doc,
+                              const int* page_indices,
+                              unsigned long length,
+                              int index,
+                              const uint32_t* page_objnums) {
+  CPDF_Document* dest = CPDFDocumentFromFPDFDocument(dest_doc);
+  CPDF_Document* src = CPDFDocumentFromFPDFDocument(src_doc);
+  if (!dest || !src || dest == src || (page_indices && length == 0)) {
+    return 0;
+  }
+
+  const uint32_t max_obj_before = dest->GetLastObjNum();
+  std::map<uint32_t, uint32_t> object_map;
+  std::map<uint32_t, uint32_t> page_map;
+  if (!ImportPagesSharing(dest, src, page_indices, length, index, page_objnums,
+                          &object_map, &page_map)) {
+    return 0;
+  }
+  const std::vector<uint32_t> candidate_objs =
+      NewObjectsOf(dest, max_obj_before, page_map);
+
+  // Copies share their source's self-contained views (a file the view opened
+  // itself, or bytes it owns), which stay valid after |src| closes. A view
+  // over the caller's callbacks does not, so its bytes are copied now. A
+  // shared unfiltered stream is written as it is, chunk by chunk, instead of
+  // being loaded whole and compressed on save.
+  for (uint32_t obj_num : candidate_objs) {
+    RetainPtr<CPDF_Object> mutable_obj = dest->GetMutableIndirectObject(obj_num);
+    CPDF_Stream* stream = mutable_obj ? mutable_obj->AsMutableStream() : nullptr;
+    if (!stream || stream->IsMemoryBased()) {
+      continue;
+    }
+    RetainPtr<IFX_SeekableReadStream> view = stream->BackingView();
+    if (!view || !view->IsSelfContained()) {
+      stream->TakeData(stream->ReadAllRawData());
+    } else if (!stream->HasFilter()) {
+      stream->set_passthrough_unfiltered(true);
+    }
+  }
+
+  std::map<uint32_t, uint32_t> dedup_remap;
+  FindDuplicateStreams(dest, max_obj_before, candidate_objs, &dedup_remap);
+  ScrubImported(dest, candidate_objs, object_map, dedup_remap);
   return 1;
 }
 

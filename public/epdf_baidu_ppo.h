@@ -30,8 +30,12 @@ EPDFBaidu_PageGenerateContentCow(FPDF_DOCUMENT document, FPDF_PAGE page);
 // Import pages from |src_doc| into |dest_doc| with full detachment (safe to
 // close |src_doc| immediately):
 //   - Two-pass page reference mapping preserving forward cross-page links
-//   - Materializes non-memory streams & scrubs cross-document CPDF_References
-//   - Deduplicates immutable streams (fonts, images, ICC) by SHA-256
+//   - Shares the source's self-contained stream views (no stream bytes are
+//     read; unfiltered ones are written as they are on save), materializes
+//     streams over caller callbacks, and scrubs cross-document
+//     CPDF_References
+//   - Deduplicates immutable streams (fonts, images, ICC): by shared view,
+//     else by SHA-256 for streams up to 16 MiB
 //   - Strips stale /StructParents and /StructParent keys
 //   - Migrates matching /Names /Dests, /Outlines bookmarks, and /OCProperties
 FPDF_EXPORT FPDF_BOOL FPDF_CALLCONV

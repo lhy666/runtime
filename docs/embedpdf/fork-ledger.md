@@ -690,6 +690,13 @@ goes in our `public/epdf_<name>.h`, never in upstream's header. The implementati
 **Guarded by.** Wave 3 PPO detached import, forward cross-page link, outline/dest/OCG preservation, and multi-page capture dedup tests.
 **When upstream touches this.** Preserve the 2-pass loop in `CPDF_PageExporter::ExportPages`.
 
+### baidu-ppo-shared-export
+**Rule.** `CPDF_PageOrganizer::set_share_stream_storage()` makes `GetNewObjId` copy objects with `CloneForHolder(src)` so copied streams share the source's self-contained read-only views; `epdf::ImportPagesWithMap` takes a `share_stream_storage` flag that `EPDFBaidu_ImportPagesDetached` sets; shared unfiltered copies are marked passthrough so a save writes them in chunks (4 MiB, `CPDF_Stream::WriteTo`) instead of loading and compressing them. `EPDFBaidu_LoadCustomDocumentRetained` / `EPDFBaidu_LoadBaseDocumentRetained` load over a caller reader that stays valid, so streams above 64 KiB stay views instead of copies.
+**Why.** Copying, extracting or splitting pages of multi-GB documents loaded every stream into memory (WASM `abort()` on 2-4 GiB splits); shared views make a page copy O(objects) instead of O(bytes), and saving or extracting streams the bytes from the source while writing; a retained reader keeps a WASM blob session's page streams out of the heap.
+**Where.** `core/fpdfapi/edit/cpdf_pageorganizer.h`, `core/fpdfapi/edit/cpdf_pageorganizer.cpp`, `core/fpdfapi/parser/cpdf_stream.cpp`, `fpdfsdk/epdf_ppo_internal.h`, `fpdfsdk/epdf_ppo.cpp`, `fpdfsdk/epdf_baidu_ppo.cpp`, `public/epdf_baidu_ppo.h`, `fpdfsdk/epdf_baidu_file.cpp`, `public/epdf_baidu_file.h`.
+**Guarded by.** `EPDFBaiduSharedExportEmbedderTest` (shared views survive closing the source and round-trip through a save, extraction keeps outlines targeting copied pages, a duplicated page keeps one large image object without reading it).
+**When upstream touches this.** Keep the flag-gated `CloneForHolder` branch in `GetNewObjId`; upstream `Clone()` stays the default.
+
 ### baidu-fontsubsetter-forms
 **Rule.** Recurse into `CPDF_FormObject` trees (with a stream-pointer cycle guard) in `CPDF_FontSubsetter::CollectSubsetCandidatesFromHolder` and decode UTF-16 surrogate pairs in `CPDF_FontSubsetter::AddUsedText` when populating `char_code_to_unicode`.
 **Why.** Prevents subsetted fonts used only inside Form XObjects from losing glyphs on save and prevents supplementary-plane Unicode characters (e.g. CJK Ext-B, emoji) from being truncated in `/ToUnicode`.

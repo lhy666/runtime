@@ -34,6 +34,11 @@ class CPDF_PageOrganizer {
   }
   bool RetargetReferences(RetainPtr<CPDF_Object> obj);
 
+  // EmbedPDF(baidu-ppo-shared-export): copies share the source's read-only
+  // stream views (CPDF_Object::CloneForHolder) instead of loading every
+  // stream's bytes, so copying pages costs no stream I/O.
+  void set_share_stream_storage(bool share) { share_stream_storage_ = share; }
+
  protected:
   CPDF_PageOrganizer(CPDF_Document* dest_doc, CPDF_Document* src_doc);
   ~CPDF_PageOrganizer();
@@ -73,6 +78,9 @@ class CPDF_PageOrganizer {
 
   // Mapping of source object number to destination object number.
   std::map<uint32_t, uint32_t> object_number_map_;
+
+  // EmbedPDF(baidu-ppo-shared-export): see set_share_stream_storage().
+  bool share_stream_storage_ = false;
 };
 
 #endif  // CORE_FPDFAPI_EDIT_CPDF_PAGEORGANIZER_H_

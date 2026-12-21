@@ -36,6 +36,25 @@ EPDFBaidu_SaveAsCopyToPathEx(FPDF_DOCUMENT document,
                              FPDF_DWORD flags,
                              int* out_status);
 
+// Loads an immutable base document over |file_access| like
+// EPDF_LoadBaseDocument(), except that streams larger than 64 KiB stay views
+// over |file_access| instead of being copied into memory when parsed, so the
+// base cache never holds their bytes. The caller keeps |file_access| and its
+// callbacks valid until the base, every layer over it and every document
+// sharing its streams are closed.
+FPDF_EXPORT EPDF_BASE_DOCUMENT FPDF_CALLCONV
+EPDFBaidu_LoadBaseDocumentRetained(FPDF_FILEACCESS* file_access,
+                                   FPDF_BYTESTRING password);
+
+// Loads a document over |file_access| like FPDF_LoadCustomDocument(), except
+// that streams larger than 64 KiB stay views over |file_access| instead of
+// being copied into memory when parsed. The caller keeps |file_access| and its
+// callbacks valid until the document and every document sharing its streams
+// (EPDFBaidu_ImportPagesDetached() copies) are closed.
+FPDF_EXPORT FPDF_DOCUMENT FPDF_CALLCONV
+EPDFBaidu_LoadCustomDocumentRetained(FPDF_FILEACCESS* file_access,
+                                     FPDF_BYTESTRING password);
+
 // Saves |layer|'s layer artifact via EPDFLayer_SaveLayerArtifactEx directly to
 // a UTF-8 |file_path|.
 FPDF_EXPORT FPDF_BOOL FPDF_CALLCONV
