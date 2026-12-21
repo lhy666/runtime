@@ -164,6 +164,7 @@ class CPDF_Creator final : public CPDF_WriteContext {
   // viewers still resolve all untouched base objects.
   bool CanFlattenIncrementalAsciiXRef() const;
   bool CanFlattenIncrementalXRefStream32() const;
+  bool HasExistingSignature() const;
   // EmbedPDF(save-generations): the creator as CPDF_WriteContext, and
   // references written with their generations.
   uint32_t GetObjectGeneration(uint32_t object_number) const override;
@@ -208,6 +209,9 @@ class CPDF_Creator final : public CPDF_WriteContext {
   bool force_64bit_xref_stream_ = false;
   FX_FILESIZE testing_start_offset_ = 0;
 #endif
+  // EmbedPDF(baidu-large-file-64bit): cached once in WriteDoc_Stage3() to
+  // avoid rescanning parser_->GetCrossRefTable()->objects_info().
+  bool flatten_incremental_ascii_ = false;
   FailureReason failure_reason_ = FailureReason::kNone;
   // EmbedPDF(signatures): see RequireNewChangingID().
   bool require_new_changing_id_ = false;

@@ -167,6 +167,8 @@ bool OutputFullIndex32(IFX_ArchiveStream* archive,
          archive->WriteByte(static_cast<uint8_t>(field3));
 }
 
+// EmbedPDF(baidu-large-file-64bit): true when any base xref section offset
+// exceeds INT32_MAX.
 bool HasXRefSectionAboveSigned32Bit(const CPDF_Parser* parser) {
   if (!parser) {
     return false;
@@ -533,6 +535,163 @@ bool CPDF_Creator::CheckEmittedOffset(FX_FILESIZE offset) {
 #endif
 }
 
+// EmbedPDF(baidu-large-file-64bit): detect existing or candidate digital
+// signatures reachable from /Root's /Perms or /AcroForm /Fields without
+// holding raw pointers across CPDF_SaveObjectReader::Read() calls.
+bool IsSignedSignatureDict(const CPDF_Dictionary* dict) {
+  return dict && dict->KeyExist("ByteRange") && dict->KeyExist("Contents");
+}
+
+bool HasSignedSignatureFromRoot(CPDF_Document* document,
+                                CPDF_SaveObjectReader::Version version,
+                                uint32_t root_objnum) {
+  if (!document || root_objnum == 0 ||
+      root_objnum == CPDF_Object::kInvalidObjNum) {
+    return false;
+  }
+
+  constexpr size_t kMaxVisitedObjects = 65536;
+  constexpr int kMaxInlineDepth = 16;
+
+  CPDF_SaveObjectReader reader(document, version);
+  std::deque<uint32_t> perms_queue;
+  std::deque<uint32_t> field_node_queue;
+  std::deque<uint32_t> value_obj_queue;
+  std::set<uint32_t> visited_nodes;
+  std::set<uint32_t> visited_values;
+
+  auto enqueue_node = [&](uint32_t objnum) {
+    if (objnum != 0 && objnum != CPDF_Object::kInvalidObjNum &&
+        visited_nodes.size() < kMaxVisitedObjects &&
+        visited_nodes.insert(objnum).second) {
+      field_node_queue.push_back(objnum);
+    }
+  };
+  auto enqueue_value = [&](uint32_t objnum) {
+    if (objnum != 0 && objnum != CPDF_Object::kInvalidObjNum &&
+        visited_values.size() < kMaxVisitedObjects &&
+        visited_values.insert(objnum).second) {
+      value_obj_queue.push_back(objnum);
+    }
+  };
+
+  auto inspect_perms_dict = [&](const CPDF_Dictionary* perms_dict) -> bool {
+    if (!perms_dict) {
+      return false;
+    }
+    CPDF_DictionaryLocker locker(perms_dict);
+    for (const auto& [key, val] : locker) {
+      (void)key;
+      if (!val) {
+        continue;
+      }
+      if (const CPDF_Reference* ref = val->AsReference()) {
+        enqueue_value(ref->GetRefObjNum());
+      } else if (IsSignedSignatureDict(val->AsDictionary())) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  auto inspect_inline_node = [&](auto&& self, const CPDF_Object* obj,
+                                 int depth) -> bool {
+    if (!obj || depth > kMaxInlineDepth) {
+      return false;
+    }
+    if (const CPDF_Reference* ref = obj->AsReference()) {
+      enqueue_node(ref->GetRefObjNum());
+      return false;
+    }
+    if (const CPDF_Array* arr = obj->AsArray()) {
+      for (size_t i = 0; i < arr->size(); ++i) {
+        if (self(self, arr->GetObjectAt(i).Get(), depth + 1)) {
+          return true;
+        }
+      }
+      return false;
+    }
+    const CPDF_Dictionary* dict = obj->AsDictionary();
+    if (!dict) {
+      return false;
+    }
+    if (RetainPtr<const CPDF_Object> v = dict->GetObjectFor("V")) {
+      if (const CPDF_Reference* v_ref = v->AsReference()) {
+        enqueue_value(v_ref->GetRefObjNum());
+      } else if (IsSignedSignatureDict(v->AsDictionary())) {
+        return true;
+      }
+    }
+    if (RetainPtr<const CPDF_Object> fields = dict->GetObjectFor("Fields")) {
+      if (self(self, fields.Get(), depth + 1)) {
+        return true;
+      }
+    }
+    if (RetainPtr<const CPDF_Object> kids = dict->GetObjectFor("Kids")) {
+      if (self(self, kids.Get(), depth + 1)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  {
+    RetainPtr<const CPDF_Object> root = reader.Read(root_objnum);
+    const CPDF_Dictionary* root_dict = root ? root->AsDictionary() : nullptr;
+    if (!root_dict) {
+      return false;
+    }
+    if (RetainPtr<const CPDF_Object> perms = root_dict->GetObjectFor("Perms")) {
+      if (const CPDF_Reference* perms_ref = perms->AsReference()) {
+        perms_queue.push_back(perms_ref->GetRefObjNum());
+      } else if (inspect_perms_dict(perms->AsDictionary())) {
+        return true;
+      }
+    }
+    if (RetainPtr<const CPDF_Object> acro =
+            root_dict->GetObjectFor("AcroForm")) {
+      if (const CPDF_Reference* acro_ref = acro->AsReference()) {
+        enqueue_node(acro_ref->GetRefObjNum());
+      } else if (const CPDF_Dictionary* acro_dict = acro->AsDictionary()) {
+        if (RetainPtr<const CPDF_Object> fields =
+                acro_dict->GetObjectFor("Fields")) {
+          if (inspect_inline_node(inspect_inline_node, fields.Get(), 0)) {
+            return true;
+          }
+        }
+      }
+    }
+  }
+
+  while (!perms_queue.empty()) {
+    const uint32_t perms_objnum = perms_queue.front();
+    perms_queue.pop_front();
+    RetainPtr<const CPDF_Object> perms_obj = reader.Read(perms_objnum);
+    if (perms_obj && inspect_perms_dict(perms_obj->AsDictionary())) {
+      return true;
+    }
+  }
+
+  while (!field_node_queue.empty()) {
+    const uint32_t node_objnum = field_node_queue.front();
+    field_node_queue.pop_front();
+    RetainPtr<const CPDF_Object> node_obj = reader.Read(node_objnum);
+    if (inspect_inline_node(inspect_inline_node, node_obj.Get(), 0)) {
+      return true;
+    }
+  }
+
+  while (!value_obj_queue.empty()) {
+    const uint32_t val_objnum = value_obj_queue.front();
+    value_obj_queue.pop_front();
+    RetainPtr<const CPDF_Object> val_obj = reader.Read(val_objnum);
+    if (val_obj && IsSignedSignatureDict(val_obj->AsDictionary())) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // EmbedPDF(baidu-large-file-64bit): flatten classic ASCII incremental xref
 // when the base chain crosses INT32_MAX so viewers that truncate /Prev to
 // signed 32-bit still resolve untouched base objects from the final table.
@@ -549,6 +708,11 @@ bool CPDF_Creator::CanFlattenIncrementalAsciiXRef() const {
   if (max_obj_num == std::numeric_limits<uint32_t>::max()) {
     return false;
   }
+#if defined(ARCH_CPU_64_BITS)
+  constexpr FX_FILESIZE kMaxAsciiOffset = kMaxTenDigitXrefOffset;
+#else
+  constexpr FX_FILESIZE kMaxAsciiOffset = kMaxFourByteXrefOffset;
+#endif
   for (const auto& [objnum, info] : table->objects_info()) {
     if (pdfium::Contains(object_offsets_, objnum)) {
       continue;
@@ -556,13 +720,36 @@ bool CPDF_Creator::CanFlattenIncrementalAsciiXRef() const {
     if (info.type == CPDF_CrossRefTable::ObjectType::kCompressed) {
       return false;
     }
+    if (info.type == CPDF_CrossRefTable::ObjectType::kNormal &&
+        (info.pos < 0 || info.pos > kMaxAsciiOffset)) {
+      return false;
+    }
   }
   return true;
 }
 
+// EmbedPDF(baidu-large-file-64bit): check whether the base or edited document
+// carries any signature dictionary so revision chains are never severed.
+bool CPDF_Creator::HasExistingSignature() const {
+  CPDF_DocumentViewScope view(document_);
+  if (parser_ && HasSignedSignatureFromRoot(
+                     document_.get(), CPDF_SaveObjectReader::Version::kOriginal,
+                     parser_->GetRootObjNum())) {
+    return true;
+  }
+  if (trailer_ && trailer_->root_number() &&
+      HasSignedSignatureFromRoot(document_.get(),
+                                 CPDF_SaveObjectReader::Version::kEffective,
+                                 trailer_->root_number())) {
+    return true;
+  }
+  return false;
+}
+
 // EmbedPDF(baidu-large-file-64bit): flatten (2 GiB, 4 GiB] incremental XRef
 // streams to /W[1 4 2] without /Prev because upstream PDFium rejects negative
-// signed 32-bit /Prev in LoadCrossRefStream().
+// signed 32-bit /Prev in LoadCrossRefStream(). Skip when the document carries
+// digital signatures so existing signature revision chains stay intact.
 bool CPDF_Creator::CanFlattenIncrementalXRefStream32() const {
   if (!is_incremental_ || !parser_ || !parser_->IsXRefStream() ||
       require_new_changing_id_ ||
@@ -596,6 +783,9 @@ bool CPDF_Creator::CanFlattenIncrementalXRefStream32() const {
         return false;
       }
     }
+  }
+  if (HasExistingSignature()) {
+    return false;
   }
   return true;
 }
@@ -819,11 +1009,13 @@ CPDF_Creator::Stage CPDF_Creator::WriteDoc_Stage3() {
     // EmbedPDF(layer-save): an append-only delta matches the base's
     // cross-reference kind (ISO 32000-1 7.5.8.4).
     if (!is_incremental_ || !parser_->IsXRefStream()) {
-      const bool flatten_incremental_ascii =
+      // EmbedPDF(baidu-large-file-64bit): compute once per save and reuse in
+      // kWriteXrefsNotIncremental81 and WriteDoc_Stage4().
+      flatten_incremental_ascii_ =
           is_incremental_ && parser_ && parser_->GetLastXRefOffset() != 0 &&
           CanFlattenIncrementalAsciiXRef();
       if (!is_incremental_ || parser_->GetLastXRefOffset() == 0 ||
-          flatten_incremental_ascii) {
+          flatten_incremental_ascii_) {
         // EmbedPDF(complete-xref): the subsection header is written with the
         // entries (kWriteXrefsNotIncremental81).
         if (!archive_->WriteString("xref\r\n")) {
@@ -856,9 +1048,7 @@ CPDF_Creator::Stage CPDF_Creator::WriteDoc_Stage3() {
     // EmbedPDF(baidu-large-file-64bit): when flattening an incremental ASCII
     // xref above INT32_MAX, consult parser_->GetCrossRefTable() for untouched
     // base objects without mutating object_offsets_.
-    const bool flatten_incremental_ascii =
-        is_incremental_ && parser_ && parser_->GetLastXRefOffset() != 0 &&
-        CanFlattenIncrementalAsciiXRef();
+    const bool flatten_incremental_ascii = flatten_incremental_ascii_;
     const uint32_t max_obj_num =
         flatten_incremental_ascii
             ? std::max(dwLastObjNum, parser_->GetLastObjNum())
@@ -1006,9 +1196,9 @@ CPDF_Creator::Stage CPDF_Creator::WriteDoc_Stage4() {
     }
   }
 #endif
+  // EmbedPDF(baidu-large-file-64bit): reuse cached ASCII flatten decision.
   const bool flatten_incremental_ascii =
-      !bXRefStream && is_incremental_ && parser_ &&
-      parser_->GetLastXRefOffset() != 0 && CanFlattenIncrementalAsciiXRef();
+      !bXRefStream && flatten_incremental_ascii_;
   const bool flatten_xref_stream_32 =
       bXRefStream && !use_64bit_entries && CanFlattenIncrementalXRefStream32();
   const uint32_t effective_last_obj_num =
@@ -1376,6 +1566,8 @@ bool CPDF_Creator::Create(Mask<CreateFlags> flags, int32_t file_version) {
 #if defined(ARCH_CPU_64_BITS)
   force_64bit_xref_stream_ = false;
 #endif
+  // EmbedPDF(baidu-large-file-64bit): reset cached ASCII flatten decision.
+  flatten_incremental_ascii_ = false;
   // EmbedPDF(layer-save): what this save finds about the layer.
   changed_since_load_ = false;
   decided_unchanged_ = false;

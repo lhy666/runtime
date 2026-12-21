@@ -6,6 +6,7 @@
 
 #include "core/fpdfapi/parser/cpdf_number.h"
 
+#include <limits>
 #include <sstream>
 
 #include "core/fpdfapi/parser/cpdf_write_generation.h"
@@ -47,13 +48,9 @@ CPDF_Object::Type CPDF_Number::GetType() const {
 }
 
 RetainPtr<CPDF_Object> CPDF_Number::Clone() const {
-  // EmbedPDF(baidu-large-file-64bit): preserve wide 64-bit integers on Clone().
-  if (number_.HasWideInt()) {
-    return FromInt64(number_.GetSigned64());
-  }
-  return number_.IsInteger()
-             ? pdfium::MakeRetain<CPDF_Number>(number_.GetSigned())
-             : pdfium::MakeRetain<CPDF_Number>(number_.GetFloat());
+  // EmbedPDF(baidu-large-file-64bit): copy FX_Number verbatim so both
+  // wide_int_ (> 4 GiB) and unsigned uint32_t (2..4 GiB) survive Clone().
+  return pdfium::MakeRetain<CPDF_Number>(number_);
 }
 
 float CPDF_Number::GetNumber() const {
@@ -80,9 +77,11 @@ void CPDF_Number::SetString(const ByteString& str) {
 }
 
 ByteString CPDF_Number::GetString() const {
-  // EmbedPDF(baidu-large-file-64bit): preserve exact 64-bit decimal text when
-  // wide_int_ is populated.
-  if (number_.HasWideInt()) {
+  // EmbedPDF(baidu-large-file-64bit): preserve exact 64-bit and unsigned
+  // 32-bit (> INT32_MAX) decimal text instead of wrapping to negative int32.
+  if (number_.HasWideInt() ||
+      (number_.IsInteger() && !number_.IsSigned() &&
+       number_.GetSigned64() > std::numeric_limits<int>::max())) {
     fxcrt::ostringstream sstream;
     sstream << number_.GetSigned64();
     return ByteString(sstream);

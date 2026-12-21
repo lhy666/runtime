@@ -51,6 +51,7 @@
 #include "public/epdf_edit.h"
 #include "public/epdf_layer.h"
 #include "public/epdf_save.h"
+#include "public/epdf_signature.h"
 #include "public/epdf_view.h"
 #include "public/fpdf_annot.h"
 #include "public/fpdf_attachment.h"
@@ -2045,6 +2046,8 @@ TEST_F(EPDFBaiduLargeFileEmbedderTest,
     EPDF_BASE_DOCUMENT base =
         EPDFBaidu_LoadBaseDocumentFromPath(base_path.c_str(), nullptr);
     ASSERT_TRUE(base);
+    constexpr std::array<uint8_t, 32> kPresetShaA = {1};
+    EPDF_SetBaseDocumentSha256(base, kPresetShaA.data());
     EPDFLayerOpenStatus open_status = EPDFLayerOpenStatus_kOpenFailed;
     ScopedFPDFDocument layer(
         EPDFLayer_OpenLayer(base, nullptr, nullptr, &open_status));
@@ -2081,6 +2084,7 @@ TEST_F(EPDFBaiduLargeFileEmbedderTest,
     ASSERT_TRUE(EPDFBaidu_SaveLayerDeltaToPathEx(
         layer.get(), delta_path.c_str(), /*append=*/false, &save_status,
         &changed));
+    EXPECT_EQ(EPDFLayerSaveStatus_kSuccess, save_status);
     ASSERT_TRUE(changed);
     const std::string delta_bytes = ReadWholeFile(delta_path);
     EXPECT_NE(delta_bytes.find("xref\r\n0 "), std::string::npos);
@@ -2091,8 +2095,10 @@ TEST_F(EPDFBaiduLargeFileEmbedderTest,
     ASSERT_TRUE(EPDFBaidu_SaveLayerDeltaToPathEx(
         layer.get(), combined_path.c_str(), /*append=*/true, &save_status,
         &changed));
+    EXPECT_EQ(EPDFLayerSaveStatus_kSuccess, save_status);
     ASSERT_TRUE(EPDFBaidu_SaveLayerArtifactToPathEx(
         layer.get(), artifact_path.c_str(), &save_status, &changed));
+    EXPECT_EQ(EPDFLayerSaveStatus_kSuccess, save_status);
 
     // Verify artifact reopening on original 2.024 GiB base still succeeds.
     const std::string artifact_bytes = ReadWholeFile(artifact_path);
@@ -2240,6 +2246,8 @@ TEST_F(EPDFBaiduLargeFileEmbedderTest,
     EPDF_BASE_DOCUMENT base =
         EPDFBaidu_LoadBaseDocumentFromPath(base_path.c_str(), nullptr);
     ASSERT_TRUE(base);
+    constexpr std::array<uint8_t, 32> kPresetShaB = {2};
+    EPDF_SetBaseDocumentSha256(base, kPresetShaB.data());
     EPDFLayerOpenStatus open_status = EPDFLayerOpenStatus_kOpenFailed;
     ScopedFPDFDocument layer(
         EPDFLayer_OpenLayer(base, nullptr, nullptr, &open_status));
@@ -2248,11 +2256,29 @@ TEST_F(EPDFBaiduLargeFileEmbedderTest,
 
     ASSERT_TRUE(AddSquareAnnotationAndCommit(layer.get()));
 
+    // Verify CPDF_Creator::object_offsets() excludes untouched base objects.
+    auto check_stream_b = pdfium::MakeRetain<StringArchiveWriteStream>();
+    std::map<uint32_t, FX_FILESIZE> emitted_offsets_b;
+    {
+      CPDF_Creator creator(CPDFDocumentFromFPDFDocument(layer.get()),
+                           check_stream_b);
+      ASSERT_TRUE(creator.Create(
+          Mask<CPDF_Creator::CreateFlags>{
+              CPDF_Creator::CreateFlags::kIncremental,
+              CPDF_Creator::CreateFlags::kIncrementalAppendOnly},
+          15));
+      emitted_offsets_b = creator.object_offsets();
+    }
+    EXPECT_EQ(0u, emitted_offsets_b.count(4u));
+    EXPECT_EQ(0u, emitted_offsets_b.count(5u));
+    EXPECT_EQ(0u, emitted_offsets_b.count(7u));
+
     int save_status = -1;
     FPDF_BOOL changed = false;
     ASSERT_TRUE(EPDFBaidu_SaveLayerDeltaToPathEx(
         layer.get(), delta_path.c_str(), /*append=*/false, &save_status,
         &changed));
+    EXPECT_EQ(EPDFLayerSaveStatus_kSuccess, save_status);
     ASSERT_TRUE(changed);
     const std::string delta_bytes = ReadWholeFile(delta_path);
     EXPECT_NE(delta_bytes.find("/Type/XRef/W[1 4 2]/Index[0 "),
@@ -2279,8 +2305,10 @@ TEST_F(EPDFBaiduLargeFileEmbedderTest,
     ASSERT_TRUE(EPDFBaidu_SaveLayerDeltaToPathEx(
         layer.get(), combined_path.c_str(), /*append=*/true, &save_status,
         &changed));
+    EXPECT_EQ(EPDFLayerSaveStatus_kSuccess, save_status);
     ASSERT_TRUE(EPDFBaidu_SaveLayerArtifactToPathEx(
         layer.get(), artifact_path.c_str(), &save_status, &changed));
+    EXPECT_EQ(EPDFLayerSaveStatus_kSuccess, save_status);
 
     // Reopen combined PDF directly (already has no /Prev!).
     ScopedFPDFDocument combined_doc(
@@ -2315,6 +2343,134 @@ TEST_F(EPDFBaiduLargeFileEmbedderTest,
     EXPECT_EQ(EPDFLayerOpenStatus_kSuccess, open_status);
     EXPECT_EQ(2, FPDF_GetPageCount(reopened_artifact.get()));
     reopened_artifact.reset();
+
+    layer.reset();
+    EPDF_ReleaseBaseDocument(base);
+  }
+
+  // Part C: Already-signed (2 GiB, 4 GiB] /Type/XRef base at 2.2 GiB must
+  // preserve /Prev on non-signing incremental saves so signature revision
+  // chains remain intact.
+  {
+    constexpr uint64_t kTailOffset = 2200000000ULL;
+    const std::string base_path = tmp.Child("base_2g_signed_xrefstm.pdf");
+    const std::string delta_path = tmp.Child("delta_2g_signed_xrefstm.bin");
+    const std::string combined_path = tmp.Child("combined_2g_signed_xrefstm.pdf");
+
+    const char* kContent = "0 0 0 rg 50 50 300 300 re f\n";
+    const size_t content_len = strlen(kContent);
+
+    std::string tail;
+    const uint64_t off1 = kTailOffset + tail.size();
+    tail +=
+        "1 0 obj\n<< /Type /Catalog /Pages 2 0 R "
+        "/AcroForm << /SigFlags 3 /Fields [6 0 R] >> >>\nendobj\n";
+    const uint64_t off2 = kTailOffset + tail.size();
+    tail += "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n";
+    const uint64_t off3 = kTailOffset + tail.size();
+    tail +=
+        "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+        "/Contents 4 0 R >>\nendobj\n";
+    const uint64_t off4 = kTailOffset + tail.size();
+    tail += "4 0 obj\n<< /Length " + std::to_string(content_len) +
+            " >>\nstream\n" + kContent + "endstream\nendobj\n";
+    const uint64_t off6 = kTailOffset + tail.size();
+    tail += "6 0 obj\n<< /FT /Sig /T (Sig1) /V 7 0 R >>\nendobj\n";
+    const uint64_t off7 = kTailOffset + tail.size();
+    tail +=
+        "7 0 obj\n<< /Type /Sig /Filter /Adobe.PPKLite "
+        "/SubFilter /adbe.pkcs7.detached /ByteRange [0 64 128 64] "
+        "/Contents <01020304> >>\nendobj\n";
+    const uint64_t xref_offset = kTailOffset + tail.size();
+    ASSERT_GT(xref_offset, 0x7fffffffULL);
+    ASSERT_LT(xref_offset, 0xffffffffULL);
+
+    std::vector<uint8_t> xref_bytes;
+    auto push_entry = [&](uint8_t type, uint32_t f2, uint16_t f3) {
+      xref_bytes.push_back(type);
+      append_be32(&xref_bytes, f2);
+      AppendUint16BE(&xref_bytes, f3);
+    };
+    push_entry(0, 5, 65535);
+    push_entry(1, static_cast<uint32_t>(off1), 0);
+    push_entry(1, static_cast<uint32_t>(off2), 0);
+    push_entry(1, static_cast<uint32_t>(off3), 0);
+    push_entry(1, static_cast<uint32_t>(off4), 0);
+    push_entry(0, 0, 0);
+    push_entry(1, static_cast<uint32_t>(off6), 0);
+    push_entry(1, static_cast<uint32_t>(off7), 0);
+    push_entry(1, static_cast<uint32_t>(xref_offset), 0);
+
+    char hdr[256];
+    snprintf(hdr, sizeof(hdr),
+             "8 0 obj << /Type /XRef /Size 9 /Root 1 0 R /W [1 4 2] /Index "
+             "[0 9] /Length %zu >>stream\r\n",
+             xref_bytes.size());
+    tail += hdr;
+    tail.append(reinterpret_cast<const char*>(xref_bytes.data()),
+                xref_bytes.size());
+    tail += "\r\nendstream\r\nendobj\r\nstartxref\r\n" +
+            std::to_string(xref_offset) + "\r\n%%EOF\r\n";
+    const uint64_t file_size = kTailOffset + tail.size();
+
+    int fd = open(base_path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+    ASSERT_GE(fd, 0);
+    static constexpr char kHeader[] = "%PDF-1.5\n%\xe2\xe3\xcf\xd3\n";
+    ASSERT_TRUE(WriteAllAt(fd, 0, kHeader, sizeof(kHeader) - 1));
+    ASSERT_TRUE(WriteAllAt(fd, static_cast<off_t>(kTailOffset), tail.data(),
+                           tail.size()));
+    close(fd);
+    ASSERT_TRUE(CloneSparseLargePdf(base_path, combined_path, kTailOffset,
+                                    file_size));
+
+    EPDF_BASE_DOCUMENT base =
+        EPDFBaidu_LoadBaseDocumentFromPath(base_path.c_str(), nullptr);
+    ASSERT_TRUE(base);
+    EPDFLayerOpenStatus open_status = EPDFLayerOpenStatus_kOpenFailed;
+    ScopedFPDFDocument layer(
+        EPDFLayer_OpenLayer(base, nullptr, nullptr, &open_status));
+    ASSERT_TRUE(layer);
+    EXPECT_EQ(1, FPDF_GetPageCount(layer.get()));
+
+    ASSERT_TRUE(AddSquareAnnotationAndCommit(layer.get()));
+
+    int save_status = -1;
+    FPDF_BOOL changed = false;
+    ASSERT_TRUE(EPDFBaidu_SaveLayerDeltaToPathEx(
+        layer.get(), delta_path.c_str(), /*append=*/false, &save_status,
+        &changed));
+    EXPECT_EQ(EPDFLayerSaveStatus_kSuccess, save_status);
+    ASSERT_TRUE(changed);
+    const std::string delta_bytes = ReadWholeFile(delta_path);
+    EXPECT_NE(delta_bytes.find("/Type/XRef/W[0 4 2]/Index["),
+              std::string::npos);
+    EXPECT_NE(delta_bytes.find("/Prev " + std::to_string(xref_offset)),
+              std::string::npos);
+
+    ASSERT_TRUE(EPDFBaidu_SaveLayerDeltaToPathEx(
+        layer.get(), combined_path.c_str(), /*append=*/true, &save_status,
+        &changed));
+    EXPECT_EQ(EPDFLayerSaveStatus_kSuccess, save_status);
+
+    ScopedFPDFDocument combined_doc(
+        FPDF_LoadDocument(combined_path.c_str(), nullptr));
+    ASSERT_TRUE(combined_doc);
+    EXPECT_EQ(1, FPDF_GetPageCount(combined_doc.get()));
+    CPDF_Parser* combined_parser =
+        CPDFDocumentFromFPDFDocument(combined_doc.get())->GetParser();
+    ASSERT_TRUE(combined_parser);
+    EXPECT_FALSE(combined_parser->xref_table_rebuilt());
+    const auto& sections = combined_parser->GetCrossRefSections();
+    ASSERT_EQ(2u, sections.size());
+    EXPECT_EQ(static_cast<FX_FILESIZE>(xref_offset), sections[0].offset);
+    EXPECT_EQ(static_cast<FX_FILESIZE>(xref_offset), sections[1].prev_offset);
+    {
+      ScopedFPDFPage p0(FPDF_LoadPage(combined_doc.get(), 0));
+      ASSERT_TRUE(p0);
+      EXPECT_EQ(1, FPDFPage_GetAnnotCount(p0.get()));
+      EXPECT_TRUE(render_has_non_white(p0.get()));
+    }
+    combined_doc.reset();
 
     layer.reset();
     EPDF_ReleaseBaseDocument(base);

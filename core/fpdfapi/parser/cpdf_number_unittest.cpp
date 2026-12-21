@@ -130,3 +130,22 @@ TEST(CPDFNumber, WriteToInt) {
     EXPECT_EQ(" -2147483648", output_stream.str());
   }
 }
+
+// EmbedPDF(baidu-large-file-64bit): unsigned integers in (2 GiB, 4 GiB] must
+// preserve their positive 64-bit value and decimal text across Clone().
+TEST(CPDFNumber, CloneAndWriteUnsignedTwoToFourGiB) {
+  auto number = pdfium::MakeRetain<CPDF_Number>(ByteStringView("2200000431"));
+  EXPECT_EQ(2200000431LL, number->GetInteger64());
+  EXPECT_EQ(static_cast<int>(2200000431u), number->GetInteger());
+
+  RetainPtr<CPDF_Object> cloned = number->Clone();
+  ASSERT_TRUE(cloned);
+  const CPDF_Number* cloned_num = cloned->AsNumber();
+  ASSERT_TRUE(cloned_num);
+  EXPECT_EQ(2200000431LL, cloned_num->GetInteger64());
+  EXPECT_EQ(static_cast<int>(2200000431u), cloned_num->GetInteger());
+
+  ByteStringArchiveStream output_stream;
+  ASSERT_TRUE(cloned_num->WriteTo(&output_stream, /*encryptor=*/nullptr));
+  EXPECT_EQ(" 2200000431", output_stream.str());
+}
