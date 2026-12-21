@@ -283,9 +283,9 @@ int CheckEmbedPDFCApi(void) {
 
   // epdf_baidu_file.h
   CHK(EPDFBaidu_LoadBaseDocumentFromPath);
-  CHK(EPDFBaidu_SaveAsCopyToPathEx);
-  CHK(EPDFBaidu_LoadCustomDocumentRetained);
   CHK(EPDFBaidu_LoadBaseDocumentRetained);
+  CHK(EPDFBaidu_LoadCustomDocumentRetained);
+  CHK(EPDFBaidu_SaveAsCopyToPathEx);
   CHK(EPDFBaidu_SaveLayerArtifactToPathEx);
   CHK(EPDFBaidu_SaveLayerDeltaToPathEx);
   CHK(EPDFBaidu_SigDigestPathRange);
