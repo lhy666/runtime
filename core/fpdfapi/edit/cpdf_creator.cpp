@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <deque>
+#include <limits>
 #include <map>
 #include <set>
 #include <utility>
@@ -21,6 +22,7 @@
 #include "core/fpdfapi/edit/cpdf_save_object_reader.h"
 #include "core/fpdfapi/edit/cpdf_save_trailer.h"
 #include "core/fpdfapi/parser/cpdf_array.h"
+#include "core/fpdfapi/parser/cpdf_cross_ref_table.h"
 #include "core/fpdfapi/parser/cpdf_crypto_handler.h"
 #include "core/fpdfapi/parser/cpdf_dictionary.h"
 #include "core/fpdfapi/parser/cpdf_document.h"
@@ -68,6 +70,9 @@ constexpr Mask<CPDF_Creator::CreateFlags> kConflictingFlags{
 // targets support 10-digit xref tables up to 9,999,999,999 bytes and XRef
 // streams beyond that.
 constexpr FX_FILESIZE kMaxFourByteXrefOffset = 0xffffffff;
+// EmbedPDF(baidu-large-file-64bit): signed 32-bit /Prev limit in upstream
+// PDFium-based viewers (e.g. Chromium PDF viewer).
+constexpr FX_FILESIZE kMaxSigned32BitXrefOffset = 0x7fffffff;
 #if defined(ARCH_CPU_64_BITS)
 constexpr FX_FILESIZE kMaxTenDigitXrefOffset = 9999999999LL;
 #endif
@@ -145,6 +150,36 @@ bool OutputIndex(IFX_ArchiveStream* archive,
          archive->WriteByte(static_cast<uint8_t>(offset)) &&
          archive->WriteByte(static_cast<uint8_t>(generation >> 8)) &&
          archive->WriteByte(static_cast<uint8_t>(generation));
+}
+
+// EmbedPDF(baidu-large-file-64bit): 1-byte type + 4-byte field2 + 2-byte
+// field3 for cumulative /W[1 4 2] XRef streams in (2 GiB, 4 GiB].
+bool OutputFullIndex32(IFX_ArchiveStream* archive,
+                       uint8_t type,
+                       uint32_t field2,
+                       uint32_t field3) {
+  return archive->WriteByte(type) &&
+         archive->WriteByte(static_cast<uint8_t>(field2 >> 24)) &&
+         archive->WriteByte(static_cast<uint8_t>(field2 >> 16)) &&
+         archive->WriteByte(static_cast<uint8_t>(field2 >> 8)) &&
+         archive->WriteByte(static_cast<uint8_t>(field2)) &&
+         archive->WriteByte(static_cast<uint8_t>(field3 >> 8)) &&
+         archive->WriteByte(static_cast<uint8_t>(field3));
+}
+
+bool HasXRefSectionAboveSigned32Bit(const CPDF_Parser* parser) {
+  if (!parser) {
+    return false;
+  }
+  if (parser->GetLastXRefOffset() > kMaxSigned32BitXrefOffset) {
+    return true;
+  }
+  for (const auto& section : parser->GetCrossRefSections()) {
+    if (section.offset > kMaxSigned32BitXrefOffset) {
+      return true;
+    }
+  }
+  return false;
 }
 
 #if defined(ARCH_CPU_64_BITS)
@@ -498,6 +533,73 @@ bool CPDF_Creator::CheckEmittedOffset(FX_FILESIZE offset) {
 #endif
 }
 
+// EmbedPDF(baidu-large-file-64bit): flatten classic ASCII incremental xref
+// when the base chain crosses INT32_MAX so viewers that truncate /Prev to
+// signed 32-bit still resolve untouched base objects from the final table.
+bool CPDF_Creator::CanFlattenIncrementalAsciiXRef() const {
+  if (!is_incremental_ || !parser_ || parser_->IsXRefStream() ||
+      !HasXRefSectionAboveSigned32Bit(parser_.get())) {
+    return false;
+  }
+  const CPDF_CrossRefTable* table = parser_->GetCrossRefTable();
+  if (!table) {
+    return false;
+  }
+  const uint32_t max_obj_num = std::max(last_obj_num_, parser_->GetLastObjNum());
+  if (max_obj_num == std::numeric_limits<uint32_t>::max()) {
+    return false;
+  }
+  for (const auto& [objnum, info] : table->objects_info()) {
+    if (pdfium::Contains(object_offsets_, objnum)) {
+      continue;
+    }
+    if (info.type == CPDF_CrossRefTable::ObjectType::kCompressed) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// EmbedPDF(baidu-large-file-64bit): flatten (2 GiB, 4 GiB] incremental XRef
+// streams to /W[1 4 2] without /Prev because upstream PDFium rejects negative
+// signed 32-bit /Prev in LoadCrossRefStream().
+bool CPDF_Creator::CanFlattenIncrementalXRefStream32() const {
+  if (!is_incremental_ || !parser_ || !parser_->IsXRefStream() ||
+      require_new_changing_id_ ||
+      !HasXRefSectionAboveSigned32Bit(parser_.get())) {
+    return false;
+  }
+  const CPDF_CrossRefTable* table = parser_->GetCrossRefTable();
+  if (!table || xref_start_ < 0 || xref_start_ > kMaxFourByteXrefOffset) {
+    return false;
+  }
+  const uint32_t max_obj_num = std::max(last_obj_num_, parser_->GetLastObjNum());
+  if (max_obj_num > std::numeric_limits<uint32_t>::max() - 2) {
+    return false;
+  }
+  for (const auto& [objnum, offset] : object_offsets_) {
+    (void)objnum;
+    if (offset < 0 || offset > kMaxFourByteXrefOffset) {
+      return false;
+    }
+  }
+  for (const auto& [objnum, info] : table->objects_info()) {
+    if (pdfium::Contains(object_offsets_, objnum)) {
+      continue;
+    }
+    if (info.type == CPDF_CrossRefTable::ObjectType::kNormal) {
+      if (info.pos < 0 || info.pos > kMaxFourByteXrefOffset) {
+        return false;
+      }
+    } else if (info.type == CPDF_CrossRefTable::ObjectType::kCompressed) {
+      if (info.archive.obj_index > 0xffff) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 // EmbedPDF(layer-save, save-traversal): an incremental save writes the objects
 // that differ from the base and that a saved root still reaches, and records
 // whether any differ from what the layer loaded. Replaces
@@ -717,7 +819,11 @@ CPDF_Creator::Stage CPDF_Creator::WriteDoc_Stage3() {
     // EmbedPDF(layer-save): an append-only delta matches the base's
     // cross-reference kind (ISO 32000-1 7.5.8.4).
     if (!is_incremental_ || !parser_->IsXRefStream()) {
-      if (!is_incremental_ || parser_->GetLastXRefOffset() == 0) {
+      const bool flatten_incremental_ascii =
+          is_incremental_ && parser_ && parser_->GetLastXRefOffset() != 0 &&
+          CanFlattenIncrementalAsciiXRef();
+      if (!is_incremental_ || parser_->GetLastXRefOffset() == 0 ||
+          flatten_incremental_ascii) {
         // EmbedPDF(complete-xref): the subsection header is written with the
         // entries (kWriteXrefsNotIncremental81).
         if (!archive_->WriteString("xref\r\n")) {
@@ -747,13 +853,33 @@ CPDF_Creator::Stage CPDF_Creator::WriteDoc_Stage3() {
     // new object at that number starts with. Upstream wrote a subsection per
     // run of written objects and gave the numbers between runs no entry;
     // Acrobat then can't judge the changes a later revision makes.
+    // EmbedPDF(baidu-large-file-64bit): when flattening an incremental ASCII
+    // xref above INT32_MAX, consult parser_->GetCrossRefTable() for untouched
+    // base objects without mutating object_offsets_.
+    const bool flatten_incremental_ascii =
+        is_incremental_ && parser_ && parser_->GetLastXRefOffset() != 0 &&
+        CanFlattenIncrementalAsciiXRef();
+    const uint32_t max_obj_num =
+        flatten_incremental_ascii
+            ? std::max(dwLastObjNum, parser_->GetLastObjNum())
+            : dwLastObjNum;
+    const CPDF_CrossRefTable* base_table =
+        flatten_incremental_ascii ? parser_->GetCrossRefTable() : nullptr;
     std::vector<uint32_t> free_numbers;
-    for (uint32_t number = 1; number <= dwLastObjNum; ++number) {
-      if (!pdfium::Contains(object_offsets_, number)) {
-        free_numbers.push_back(number);
+    for (uint32_t number = 1; number <= max_obj_num; ++number) {
+      if (pdfium::Contains(object_offsets_, number)) {
+        continue;
       }
+      if (base_table) {
+        const auto* base_info = base_table->GetObjectInfo(number);
+        if (base_info &&
+            base_info->type == CPDF_CrossRefTable::ObjectType::kNormal) {
+          continue;
+        }
+      }
+      free_numbers.push_back(number);
     }
-    FX_SAFE_UINT32 entry_count = dwLastObjNum;
+    FX_SAFE_UINT32 entry_count = max_obj_num;
     entry_count += 1;
     if (!entry_count.IsValid()) {
       return Stage::kInvalid;
@@ -765,7 +891,9 @@ CPDF_Creator::Stage CPDF_Creator::WriteDoc_Stage3() {
       return Stage::kInvalid;
     }
     size_t next_free = 0;
-    for (uint32_t objnum = 1; objnum <= dwLastObjNum; ++objnum) {
+    // EmbedPDF(baidu-large-file-64bit): walk max_obj_num so flattened ASCII
+    // tables include untouched base entries beyond last_obj_num_.
+    for (uint32_t objnum = 1; objnum <= max_obj_num; ++objnum) {
       if (next_free < free_numbers.size() &&
           free_numbers[next_free] == objnum) {
         ++next_free;
@@ -775,12 +903,27 @@ CPDF_Creator::Stage CPDF_Creator::WriteDoc_Stage3() {
       } else {
         // EmbedPDF(save-generations, layer-save): each entry carries its
         // object's generation, and only an offset an entry can hold.
-        const FX_FILESIZE offset = object_offsets_[objnum];
+        FX_FILESIZE offset = 0;
+        uint32_t generation = 0;
+        auto emitted = object_offsets_.find(objnum);
+        if (emitted != object_offsets_.end()) {
+          offset = emitted->second;
+          generation = GetObjectGeneration(objnum);
+        } else {
+          DCHECK(base_table);
+          const auto* base_info = base_table->GetObjectInfo(objnum);
+          DCHECK(base_info &&
+                 base_info->type == CPDF_CrossRefTable::ObjectType::kNormal);
+          offset = base_info->pos;
+          generation = base_info->gennum;
+        }
         if (!CheckEmittedOffset(offset)) {
           return Stage::kInvalid;
         }
+        // EmbedPDF(baidu-large-file-64bit): format either the emitted object's
+        // generation or the untouched base entry's generation.
         str = FormatXrefOffset10(offset) +
-              ByteString::Format(" %05u n\r\n", GetObjectGeneration(objnum));
+              ByteString::Format(" %05u n\r\n", generation);
       }
       if (!archive_->WriteString(str.AsStringView())) {
         return Stage::kInvalid;
@@ -846,13 +989,45 @@ CPDF_Creator::Stage CPDF_Creator::WriteDoc_Stage4() {
   // EmbedPDF(baidu-large-file-64bit): force 64-bit XRef stream above 9.31 GiB.
   bXRefStream = force_64bit_xref_stream_ || bXRefStream;
 #endif
+  // EmbedPDF(baidu-large-file-64bit): determine 64-bit vs flattened 32-bit
+  // XRef stream mode before writing the stream object number, /Size, or /Prev.
+  bool use_64bit_entries = false;
+#if defined(ARCH_CPU_64_BITS)
+  if (bXRefStream) {
+    use_64bit_entries =
+        force_64bit_xref_stream_ || xref_start_ > kMaxFourByteXrefOffset;
+    if (!use_64bit_entries) {
+      for (const auto& [object_number, offset] : object_offsets_) {
+        if (offset > kMaxFourByteXrefOffset) {
+          use_64bit_entries = true;
+          break;
+        }
+      }
+    }
+  }
+#endif
+  const bool flatten_incremental_ascii =
+      !bXRefStream && is_incremental_ && parser_ &&
+      parser_->GetLastXRefOffset() != 0 && CanFlattenIncrementalAsciiXRef();
+  const bool flatten_xref_stream_32 =
+      bXRefStream && !use_64bit_entries && CanFlattenIncrementalXRefStream32();
+  const uint32_t effective_last_obj_num =
+      (flatten_incremental_ascii || flatten_xref_stream_32)
+          ? std::max(last_obj_num_, parser_->GetLastObjNum())
+          : last_obj_num_;
+  FX_SAFE_UINT32 trailer_size = effective_last_obj_num;
+  trailer_size += bXRefStream ? 2 : 1;
+  if (!trailer_size.IsValid()) {
+    return Stage::kInvalid;
+  }
+  const uint32_t xref_object_number = effective_last_obj_num + 1;
   if (!bXRefStream) {
     if (!archive_->WriteString("trailer\r\n<<")) {
       return Stage::kInvalid;
     }
   } else {
     // EmbedPDF(bug-fix): the number the stream's own entry lists (below).
-    if (!archive_->WriteDWord(last_obj_num_ + 1) ||
+    if (!archive_->WriteDWord(xref_object_number) ||
         !archive_->WriteString(" 0 obj <<")) {
       return Stage::kInvalid;
     }
@@ -892,11 +1067,6 @@ CPDF_Creator::Stage CPDF_Creator::WriteDoc_Stage4() {
 
   // EmbedPDF(save-traversal): /Size can't overflow, and an incremental save
   // never shrinks it below the input's.
-  FX_SAFE_UINT32 trailer_size = last_obj_num_;
-  trailer_size += bXRefStream ? 2 : 1;
-  if (!trailer_size.IsValid()) {
-    return Stage::kInvalid;
-  }
   uint32_t size = trailer_size.ValueOrDie();
   if (is_incremental_) {
     const int original_size =
@@ -908,7 +1078,7 @@ CPDF_Creator::Stage CPDF_Creator::WriteDoc_Stage4() {
   if (!archive_->WriteString("/Size ") || !archive_->WriteDWord(size)) {
     return Stage::kInvalid;
   }
-  if (is_incremental_) {
+  if (is_incremental_ && !flatten_xref_stream_32) {
     FX_FILESIZE prev = parser_->GetLastXRefOffset();
     if (prev) {
       if (!archive_->WriteString("/Prev ") || !archive_->WriteFilesize(prev)) {
@@ -934,22 +1104,11 @@ CPDF_Creator::Stage CPDF_Creator::WriteDoc_Stage4() {
     // (the trailer-end scanner, pyHanko) stop at a missing one. Include the
     // xref stream's own entry. Two bytes cover every generation allowed by
     // PDF, including generations above 255.
-    const uint32_t xref_object_number = last_obj_num_ + 1;
     object_offsets_[xref_object_number] = xref_start_;
 #if defined(ARCH_CPU_64_BITS)
     // EmbedPDF(baidu-large-file-64bit): switch from /W[0 4 2] to 8-byte offsets
     // when any entry exceeds 4 GiB, and emit full /W[1 8 2] XRef stream on
     // forced non-incremental saves above 9.31 GiB. Keep <= 4 GiB identical.
-    bool use_64bit_entries =
-        force_64bit_xref_stream_ || xref_start_ > kMaxFourByteXrefOffset;
-    if (!use_64bit_entries) {
-      for (const auto& [object_number, offset] : object_offsets_) {
-        if (offset > kMaxFourByteXrefOffset) {
-          use_64bit_entries = true;
-          break;
-        }
-      }
-    }
     if (use_64bit_entries) {
       const bool full_xref_stream =
           !is_incremental_ || !parser_ || parser_->GetLastXRefOffset() == 0;
@@ -1034,29 +1193,112 @@ CPDF_Creator::Stage CPDF_Creator::WriteDoc_Stage4() {
     } else
 #endif
     {
-      if (!archive_->WriteString("/Type/XRef/W[0 4 2]/Index[")) {
-        return Stage::kInvalid;
-      }
-      for (const auto& [object_number, offset] : object_offsets_) {
-        if (!archive_->WriteDWord(object_number) ||
-            !archive_->WriteString(" 1 ")) {
+      // EmbedPDF(baidu-large-file-64bit): emit cumulative /Type/XRef/W[1 4 2]
+      // stream without /Prev for (2 GiB, 4 GiB] incremental saves.
+      if (flatten_xref_stream_32) {
+        const CPDF_CrossRefTable* base_table = parser_->GetCrossRefTable();
+        std::vector<uint32_t> free_numbers;
+        for (uint32_t number = 1; number <= effective_last_obj_num; ++number) {
+          if (pdfium::Contains(object_offsets_, number)) {
+            continue;
+          }
+          const auto* base_info =
+              base_table ? base_table->GetObjectInfo(number) : nullptr;
+          if (base_info &&
+              (base_info->type == CPDF_CrossRefTable::ObjectType::kNormal ||
+               base_info->type ==
+                   CPDF_CrossRefTable::ObjectType::kCompressed)) {
+            continue;
+          }
+          free_numbers.push_back(number);
+        }
+        FX_SAFE_UINT32 length = xref_object_number;
+        length += 1;
+        length *= 7;
+        if (!length.IsValid() ||
+            !archive_->WriteString("/Type/XRef/W[1 4 2]/Index[0 ") ||
+            !archive_->WriteDWord(xref_object_number + 1) ||
+            !archive_->WriteString("]/Length ") ||
+            !archive_->WriteDWord(length.ValueOrDie()) ||
+            !archive_->WriteString(">>stream\r\n")) {
           return Stage::kInvalid;
         }
-      }
-      FX_SAFE_UINT32 length = object_offsets_.size();
-      length *= 6;
-      if (!length.IsValid() || !archive_->WriteString("]/Length ") ||
-          !archive_->WriteDWord(length.ValueOrDie()) ||
-          !archive_->WriteString(">>stream\r\n")) {
-        return Stage::kInvalid;
-      }
-      for (const auto& [object_number, offset] : object_offsets_) {
-        const uint32_t generation = object_number == xref_object_number
-                                        ? 0
-                                        : GetObjectGeneration(object_number);
-        if (!CheckEmittedOffset(offset) ||
-            !OutputIndex(archive_.get(), offset, generation)) {
+        const uint32_t first_free = free_numbers.empty() ? 0 : free_numbers[0];
+        if (!OutputFullIndex32(archive_.get(), 0, first_free, 65535)) {
           return Stage::kInvalid;
+        }
+        size_t next_free = 0;
+        for (uint32_t objnum = 1; objnum <= effective_last_obj_num; ++objnum) {
+          if (next_free < free_numbers.size() &&
+              free_numbers[next_free] == objnum) {
+            ++next_free;
+            const uint32_t link =
+                next_free < free_numbers.size() ? free_numbers[next_free] : 0;
+            if (!OutputFullIndex32(archive_.get(), 0, link, 0)) {
+              return Stage::kInvalid;
+            }
+          } else {
+            auto emitted = object_offsets_.find(objnum);
+            if (emitted != object_offsets_.end()) {
+              if (!CheckEmittedOffset(emitted->second) ||
+                  !OutputFullIndex32(archive_.get(), 1,
+                                     static_cast<uint32_t>(emitted->second),
+                                     GetObjectGeneration(objnum))) {
+                return Stage::kInvalid;
+              }
+            } else {
+              DCHECK(base_table);
+              const auto* base_info = base_table->GetObjectInfo(objnum);
+              DCHECK(base_info);
+              if (base_info->type == CPDF_CrossRefTable::ObjectType::kNormal) {
+                if (!CheckEmittedOffset(base_info->pos) ||
+                    !OutputFullIndex32(archive_.get(), 1,
+                                       static_cast<uint32_t>(base_info->pos),
+                                       base_info->gennum)) {
+                  return Stage::kInvalid;
+                }
+              } else {
+                DCHECK_EQ(base_info->type,
+                          CPDF_CrossRefTable::ObjectType::kCompressed);
+                if (!OutputFullIndex32(archive_.get(), 2,
+                                       base_info->archive.obj_num,
+                                       base_info->archive.obj_index)) {
+                  return Stage::kInvalid;
+                }
+              }
+            }
+          }
+        }
+        if (!CheckEmittedOffset(xref_start_) ||
+            !OutputFullIndex32(archive_.get(), 1,
+                               static_cast<uint32_t>(xref_start_), 0)) {
+          return Stage::kInvalid;
+        }
+      } else {
+        if (!archive_->WriteString("/Type/XRef/W[0 4 2]/Index[")) {
+          return Stage::kInvalid;
+        }
+        for (const auto& [object_number, offset] : object_offsets_) {
+          if (!archive_->WriteDWord(object_number) ||
+              !archive_->WriteString(" 1 ")) {
+            return Stage::kInvalid;
+          }
+        }
+        FX_SAFE_UINT32 length = object_offsets_.size();
+        length *= 6;
+        if (!length.IsValid() || !archive_->WriteString("]/Length ") ||
+            !archive_->WriteDWord(length.ValueOrDie()) ||
+            !archive_->WriteString(">>stream\r\n")) {
+          return Stage::kInvalid;
+        }
+        for (const auto& [object_number, offset] : object_offsets_) {
+          const uint32_t generation = object_number == xref_object_number
+                                          ? 0
+                                          : GetObjectGeneration(object_number);
+          if (!CheckEmittedOffset(offset) ||
+              !OutputIndex(archive_.get(), offset, generation)) {
+            return Stage::kInvalid;
+          }
         }
       }
       if (!archive_->WriteString("\r\nendstream\r\nendobj")) {

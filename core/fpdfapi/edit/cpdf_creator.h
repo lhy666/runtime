@@ -159,6 +159,11 @@ class CPDF_Creator final : public CPDF_WriteContext {
   bool IsClearMetadata(uint32_t objnum) const;
   // EmbedPDF(layer-save): refuses an offset an entry can't hold.
   bool CheckEmittedOffset(FX_FILESIZE offset);
+  // EmbedPDF(baidu-large-file-64bit): emit a self-contained cumulative xref
+  // when an incremental base has xref offsets above INT32_MAX so 32-bit /Prev
+  // viewers still resolve all untouched base objects.
+  bool CanFlattenIncrementalAsciiXRef() const;
+  bool CanFlattenIncrementalXRefStream32() const;
   // EmbedPDF(save-generations): the creator as CPDF_WriteContext, and
   // references written with their generations.
   uint32_t GetObjectGeneration(uint32_t object_number) const override;
