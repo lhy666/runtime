@@ -661,12 +661,12 @@ TEST_F(EPDFSaveEmbedderTest, LayerRevisionKeepsBaseAndLoadedBaselinesSeparate) {
   ASSERT_TRUE(EPDFLayer_SaveDeltaEx(reopened.get(), this, nullptr, &changed));
   EXPECT_FALSE(changed);
   EXPECT_TRUE(GetString().empty());
+  auto* doc = CPDFDocumentFromFPDFDocument(reopened.get());
   ASSERT_TRUE(EPDFLayer_SaveDelta(reopened.get(), this, nullptr));
   const auto model =
       AnalyzeSavedPdf(input + GetString(), nullptr, input.size());
-  EXPECT_EQ((std::set<uint32_t>{3}), model.written);
+  EXPECT_EQ((std::set<uint32_t>{3, doc->GetLastObjNum() + 1}), model.written);
 
-  auto* doc = CPDFDocumentFromFPDFDocument(reopened.get());
   doc->GetMutablePageDictionary(0)->RemoveFor("Rotate");
   ClearString();
   ASSERT_TRUE(EPDFLayer_SaveDeltaEx(reopened.get(), this, nullptr, &changed));

@@ -14,11 +14,13 @@
 
 #include "core/fpdfapi/parser/cpdf_dictionary.h"
 #include "core/fpdfapi/parser/cpdf_document.h"
+#include "core/fpdfapi/parser/cpdf_parser.h"
 #include "core/fpdfapi/parser/cpdf_reference.h"
 #include "fpdfsdk/cpdfsdk_helpers.h"
 #include "fpdfsdk/epdf_edit_test_util.h"
 #include "public/cpp/fpdf_scopers.h"
 #include "public/epdf_annot.h"
+#include "public/epdf_baidu_ppo.h"
 #include "public/epdf_doc.h"
 #include "public/epdf_save.h"
 #include "public/epdf_view.h"
@@ -2052,6 +2054,107 @@ TEST_F(EPDFLayerEmbedderTest, LayerDrawsImagesInPatternsAndType3Glyphs) {
       EXPECT_EQ(expected[page_index], HashBitmap(bitmap.get()))
           << "page " << page_index;
     }
+  }
+
+  EPDF_ReleaseBaseDocument(base);
+}
+
+TEST_F(EPDFLayerEmbedderTest, SaveDeltaEmitsXRefStreamForXRefStreamBase) {
+  static constexpr char kBaseFile[] = "annotation_stamp_with_ap.pdf";
+  static constexpr char kInsertFile[] = "rectangles.pdf";
+  const std::string base_path = PathService::GetTestFilePath(kBaseFile);
+  ASSERT_FALSE(base_path.empty());
+  const std::vector<uint8_t> base_file_bytes =
+      GetFileContents(base_path.c_str());
+  ASSERT_FALSE(base_file_bytes.empty());
+  const std::string base_bytes(
+      reinterpret_cast<const char*>(base_file_bytes.data()),
+      base_file_bytes.size());
+
+  FileAccessForTesting base_access(kBaseFile);
+  EPDF_BASE_DOCUMENT base = EPDF_LoadBaseDocument(&base_access, nullptr);
+  ASSERT_TRUE(base);
+
+  EPDFLayerOpenStatus open_status = EPDFLayerOpenStatus_kOpenFailed;
+  ScopedFPDFDocument layer(
+      EPDFLayer_OpenLayer(base, nullptr, nullptr, &open_status));
+  ASSERT_TRUE(layer);
+  EXPECT_EQ(EPDFLayerOpenStatus_kSuccess, open_status);
+
+  CPDF_Document* layer_cpdf = CPDFDocumentFromFPDFDocument(layer.get());
+  ASSERT_TRUE(layer_cpdf && layer_cpdf->GetParser());
+  ASSERT_TRUE(layer_cpdf->GetParser()->IsXRefStream());
+  const int base_pages = FPDF_GetPageCount(layer.get());
+  ASSERT_GT(base_pages, 0);
+
+  const std::string insert_path = PathService::GetTestFilePath(kInsertFile);
+  ASSERT_FALSE(insert_path.empty());
+  ScopedFPDFDocument insert_doc(
+      FPDF_LoadDocument(insert_path.c_str(), nullptr));
+  ASSERT_TRUE(insert_doc);
+  const int insert_pages = FPDF_GetPageCount(insert_doc.get());
+  ASSERT_GT(insert_pages, 0);
+  ASSERT_TRUE(EPDFBaidu_ImportPagesDetached(layer.get(), insert_doc.get(),
+                                            nullptr, 0, /*index=*/0, nullptr));
+  insert_doc.reset();
+  const int expected_total = base_pages + insert_pages;
+  EXPECT_EQ(expected_total, FPDF_GetPageCount(layer.get()));
+
+  ClearString();
+  EPDFLayerSaveStatus save_status = EPDFLayerSaveStatus_kSaveFailed;
+  FPDF_BOOL changed = false;
+  ASSERT_TRUE(
+      EPDFLayer_SaveDeltaEx(layer.get(), this, &save_status, &changed));
+  EXPECT_EQ(EPDFLayerSaveStatus_kSuccess, save_status);
+  EXPECT_TRUE(changed);
+  const std::string delta = GetString();
+  ASSERT_FALSE(delta.empty());
+  EXPECT_NE(std::string::npos, delta.find("/Type/XRef"));
+  EXPECT_EQ(std::string::npos, delta.find("\nxref\r\n"));
+  EXPECT_NE(0u, delta.find("xref\r\n"));
+
+  ClearString();
+  save_status = EPDFLayerSaveStatus_kSaveFailed;
+  changed = false;
+  ASSERT_TRUE(EPDFLayer_SaveLayerArtifactEx(layer.get(), this, &save_status,
+                                            &changed));
+  EXPECT_EQ(EPDFLayerSaveStatus_kSuccess, save_status);
+  EXPECT_TRUE(changed);
+  const std::string artifact = GetString();
+  ASSERT_FALSE(artifact.empty());
+
+  FPDF_FILEACCESS delta_access = {};
+  delta_access.m_FileLen = delta.size();
+  delta_access.m_GetBlock = GetBlockFromString;
+  delta_access.m_Param = const_cast<std::string*>(&delta);
+  EPDFLayerOpenStatus replay_status = EPDFLayerOpenStatus_kOpenFailed;
+  ScopedFPDFDocument replayed(
+      EPDFLayer_OpenLayer(base, &delta_access, nullptr, &replay_status));
+  ASSERT_TRUE(replayed);
+  EXPECT_EQ(EPDFLayerOpenStatus_kSuccess, replay_status);
+  EXPECT_EQ(expected_total, FPDF_GetPageCount(replayed.get()));
+
+  FPDF_FILEACCESS artifact_access = {};
+  artifact_access.m_FileLen = artifact.size();
+  artifact_access.m_GetBlock = GetBlockFromString;
+  artifact_access.m_Param = const_cast<std::string*>(&artifact);
+  replay_status = EPDFLayerOpenStatus_kOpenFailed;
+  ScopedFPDFDocument replayed_artifact(EPDFLayer_OpenLayerArtifact(
+      base, &artifact_access, nullptr, &replay_status));
+  ASSERT_TRUE(replayed_artifact);
+  EXPECT_EQ(EPDFLayerOpenStatus_kSuccess, replay_status);
+  EXPECT_EQ(expected_total, FPDF_GetPageCount(replayed_artifact.get()));
+
+  const std::string materialized = base_bytes + delta;
+  ScopedFPDFDocument reopened(FPDF_LoadMemDocument64(
+      materialized.data(), materialized.size(), nullptr));
+  ASSERT_TRUE(reopened);
+  ASSERT_EQ(expected_total, FPDF_GetPageCount(reopened.get()));
+  for (int i = 0; i < expected_total; ++i) {
+    ScopedFPDFPage page(FPDF_LoadPage(reopened.get(), i));
+    ASSERT_TRUE(page) << "page " << i;
+    ScopedFPDFBitmap bitmap = RenderPage(page.get());
+    ASSERT_TRUE(bitmap) << "page " << i;
   }
 
   EPDF_ReleaseBaseDocument(base);

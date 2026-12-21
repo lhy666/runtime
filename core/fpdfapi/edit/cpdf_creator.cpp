@@ -482,8 +482,7 @@ bool CPDF_Creator::CheckEmittedOffset(FX_FILESIZE offset) {
   }
   const bool using_xref_stream =
       force_64bit_xref_stream_ ||
-      (is_incremental_ && !is_incremental_append_only_ && parser_ &&
-       parser_->IsXRefStream());
+      (is_incremental_ && parser_ && parser_->IsXRefStream());
   if (using_xref_stream || offset <= kMaxTenDigitXrefOffset) {
     return true;
   }
@@ -715,10 +714,9 @@ CPDF_Creator::Stage CPDF_Creator::WriteDoc_Stage3() {
       stage_ = Stage::kWriteTrailerAndFinish90;
     } else
 #endif
-    // EmbedPDF(layer-save): an append-only delta writes a cross-reference
-    // table, never a stream.
-    if (!is_incremental_ || is_incremental_append_only_ ||
-        !parser_->IsXRefStream()) {
+    // EmbedPDF(layer-save): an append-only delta matches the base's
+    // cross-reference kind (ISO 32000-1 7.5.8.4).
+    if (!is_incremental_ || !parser_->IsXRefStream()) {
       if (!is_incremental_ || parser_->GetLastXRefOffset() == 0) {
         // EmbedPDF(complete-xref): the subsection header is written with the
         // entries (kWriteXrefsNotIncremental81).
@@ -841,10 +839,9 @@ CPDF_Creator::Stage CPDF_Creator::WriteDoc_Stage3() {
 CPDF_Creator::Stage CPDF_Creator::WriteDoc_Stage4() {
   DCHECK_GE(stage_, Stage::kWriteTrailerAndFinish90);
 
-  // EmbedPDF(layer-save): an append-only delta writes a cross-reference
-  // table, never a stream.
-  bool bXRefStream = is_incremental_ && !is_incremental_append_only_ &&
-                     parser_->IsXRefStream();
+  // EmbedPDF(layer-save): an append-only delta matches the base's
+  // cross-reference kind (ISO 32000-1 7.5.8.4).
+  bool bXRefStream = is_incremental_ && parser_->IsXRefStream();
 #if defined(ARCH_CPU_64_BITS)
   // EmbedPDF(baidu-large-file-64bit): force 64-bit XRef stream above 9.31 GiB.
   bXRefStream = force_64bit_xref_stream_ || bXRefStream;
