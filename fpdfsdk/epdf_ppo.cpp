@@ -706,7 +706,8 @@ bool ImportPagesWithMap(CPDF_Document* dest,
                         unsigned long length,
                         int index,
                         const uint32_t* page_objnums,
-                        std::map<uint32_t, uint32_t>* out_object_map) {
+                        std::map<uint32_t, uint32_t>* out_object_map,
+                        bool share_stream_storage) {
   if (!dest || !src || dest == src || (page_indices && length == 0)) {
     return false;
   }
@@ -730,6 +731,8 @@ bool ImportPagesWithMap(CPDF_Document* dest,
 
   const FieldPlan plan = PlanFields(src, indices);
   CPDF_PageExporter exporter(dest, src);
+  // EmbedPDF(baidu-ppo-shared-export): share stream views when asked.
+  exporter.set_share_stream_storage(share_stream_storage);
   // The fields' copies are named before the pages are copied, so what the
   // pages reach of a field (a reset action naming it) reaches its copy.
   for (uint32_t field : plan.fields) {

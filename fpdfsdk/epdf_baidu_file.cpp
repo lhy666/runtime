@@ -10,18 +10,24 @@
 #include <stdio.h>
 
 #include <algorithm>
+#include <memory>
 #include <limits>
 #include <optional>
 #include <utility>
 #include <vector>
 
 #include "build/build_config.h"
+#include "core/fpdfapi/page/cpdf_docpagedata.h"
 #include "core/fpdfapi/parser/cpdf_base_document.h"
+#include "core/fpdfapi/parser/cpdf_document.h"
+#include "core/fpdfapi/render/cpdf_docrenderdata.h"
 #include "core/fpdfapi/parser/cpdf_parser.h"
 #include "core/fxcrt/bytestring.h"
 #include "core/fxcrt/cfx_fileaccess_stream.h"
 #include "core/fxcrt/compiler_specific.h"
+#include "core/fxcrt/fx_safe_types.h"
 #include "core/fxcrt/fx_stream.h"
+#include "core/fxcrt/numerics/safe_conversions.h"
 #include "core/fxcrt/retain_ptr.h"
 #include "core/fxcrt/span.h"
 #include "core/fxcrt/widestring.h"
@@ -112,6 +118,41 @@ bool HashStreamRange(IFX_SeekableReadStream* file,
   return true;
 }
 
+// A caller's FPDF_FILEACCESS whose bytes the caller promises to keep valid
+// for the life of every document that reads them (see
+// EPDFBaidu_LoadCustomDocumentRetained()), so streams parsed from it may stay
+// views over it rather than copies.
+class RetainedCustomAccess final : public IFX_SeekableReadStream {
+ public:
+  CONSTRUCT_VIA_MAKE_RETAIN;
+
+  FX_FILESIZE GetSize() override {
+    return static_cast<FX_FILESIZE>(file_access_.m_FileLen);
+  }
+  bool ReadBlockAtOffset(pdfium::span<uint8_t> buffer,
+                         FX_FILESIZE offset) override {
+    if (buffer.empty() || offset < 0 ||
+        !pdfium::IsValueInRangeForNumericType<FX_FILESIZE>(buffer.size())) {
+      return false;
+    }
+    FX_SAFE_FILESIZE new_pos = buffer.size();
+    new_pos += offset;
+    return new_pos.IsValid() && new_pos.ValueOrDie() <= GetSize() &&
+           file_access_.m_GetBlock(
+               file_access_.m_Param,
+               pdfium::checked_cast<unsigned long>(offset), buffer.data(),
+               pdfium::checked_cast<unsigned long>(buffer.size()));
+  }
+  bool IsSelfContained() const override { return true; }
+
+ private:
+  explicit RetainedCustomAccess(FPDF_FILEACCESS* file_access)
+      : file_access_(*file_access) {}
+  ~RetainedCustomAccess() override = default;
+
+  FPDF_FILEACCESS file_access_;
+};
+
 }  // namespace
 
 FPDF_EXPORT EPDF_BASE_DOCUMENT FPDF_CALLCONV
@@ -162,6 +203,42 @@ EPDFBaidu_SaveAsCopyToPathEx(FPDF_DOCUMENT document,
         (save_ok && io_ok) ? status : EPDFSaveStatus_kFailed);
   }
   return save_ok && io_ok;
+}
+
+FPDF_EXPORT EPDF_BASE_DOCUMENT FPDF_CALLCONV
+EPDFBaidu_LoadBaseDocumentRetained(FPDF_FILEACCESS* file_access,
+                                   FPDF_BYTESTRING password) {
+  if (!file_access || !file_access->m_GetBlock) {
+    ProcessParseError(CPDF_Parser::FILE_ERROR);
+    return nullptr;
+  }
+  RetainPtr<CPDF_BaseDocument> base = pdfium::MakeRetain<CPDF_BaseDocument>();
+  CPDF_Parser::Error error = base->LoadBaseDoc(
+      pdfium::MakeRetain<RetainedCustomAccess>(file_access), password);
+  if (error != CPDF_Parser::SUCCESS) {
+    ProcessParseError(error);
+    return nullptr;
+  }
+  return reinterpret_cast<EPDF_BASE_DOCUMENT>(base.Leak());
+}
+
+FPDF_EXPORT FPDF_DOCUMENT FPDF_CALLCONV
+EPDFBaidu_LoadCustomDocumentRetained(FPDF_FILEACCESS* file_access,
+                                     FPDF_BYTESTRING password) {
+  if (!file_access || !file_access->m_GetBlock) {
+    ProcessParseError(CPDF_Parser::FILE_ERROR);
+    return nullptr;
+  }
+  auto document =
+      std::make_unique<CPDF_Document>(std::make_unique<CPDF_DocRenderData>(),
+                                      std::make_unique<CPDF_DocPageData>());
+  CPDF_Parser::Error error = document->LoadDoc(
+      pdfium::MakeRetain<RetainedCustomAccess>(file_access), password);
+  if (error != CPDF_Parser::SUCCESS) {
+    ProcessParseError(error);
+    return nullptr;
+  }
+  return FPDFDocumentFromCPDFDocument(document.release());
 }
 
 FPDF_EXPORT FPDF_BOOL FPDF_CALLCONV

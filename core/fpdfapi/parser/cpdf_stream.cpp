@@ -366,7 +366,9 @@ bool CPDF_Stream::WriteTo(IFX_ArchiveStream* archive,
           return false;
         }
       } else {
-        static constexpr size_t kWriteChunkBytes = 256 * 1024;
+        // EmbedPDF(baidu-ppo-shared-export): 4 MiB copies keep multi-GB
+        // extracts near disk speed (fewer read/write calls per byte).
+        static constexpr size_t kWriteChunkBytes = 4 * 1024 * 1024;
         DataVector<uint8_t> chunk(
             static_cast<size_t>(std::min<uint64_t>(kWriteChunkBytes, raw_size)));
         uint64_t offset = 0;

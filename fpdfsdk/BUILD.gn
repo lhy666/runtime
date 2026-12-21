@@ -268,6 +268,7 @@ pdfium_embeddertest_source_set("embeddertests") {
     "epdf_flatten_embeddertest.cpp",
     # EmbedPDF: covers baidu 64-bit large file path APIs and > 4 GiB / > 9.31 GiB XRef streams.
     "epdf_baidu_large_file_embeddertest.cpp",
+    "epdf_baidu_shared_export_embeddertest.cpp",
     # EmbedPDF: covers base documents and layers (public/epdf_layer.h).
     "epdf_layer_embeddertest.cpp",
     # EmbedPDF: covers saves (public/epdf_save.h).

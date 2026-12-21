@@ -151,7 +151,9 @@ uint32_t CPDF_PageOrganizer::GetNewObjId(CPDF_Reference* ref) {
     return 0;
   }
 
-  RetainPtr<CPDF_Object> clone = direct->Clone();
+  // EmbedPDF(baidu-ppo-shared-export): share self-contained stream views.
+  RetainPtr<CPDF_Object> clone =
+      share_stream_storage_ ? direct->CloneForHolder(src()) : direct->Clone();
   const CPDF_Dictionary* dict_clone = clone->AsDictionary();
   if (dict_clone && dict_clone->KeyExist("Type")) {
     ByteString type = dict_clone->GetByteStringFor("Type");
