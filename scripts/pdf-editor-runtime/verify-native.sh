@@ -149,6 +149,34 @@ case "$TARGET" in
       exit 1
     }
 
+    echo "Checking Mach-O minimum macOS version and dyld compatibility for $TARGET..."
+    check_darwin_binary_compat() {
+      local bin="$1"
+      local load_cmds
+      load_cmds="$(otool -l "$bin")"
+      local minos
+      minos="$(printf '%s\n' "$load_cmds" | awk '/cmd LC_BUILD_VERSION/{f=1;next} f && /cmd /{f=0} f && $1=="minos"{print $2; exit}')"
+      if [[ "$minos" != "11.0" ]]; then
+        echo "Expected LC_BUILD_VERSION minos 11.0 in $bin, got: ${minos:-<missing>}" >&2
+        exit 1
+      fi
+      if [[ "$TARGET" == "darwin-x64" ]]; then
+        if printf '%s\n' "$load_cmds" | grep -q 'cmd LC_DYLD_CHAINED_FIXUPS'; then
+          echo "Unexpected LC_DYLD_CHAINED_FIXUPS in darwin-x64 binary $bin (breaks macOS 11 x86_64 dyld)" >&2
+          exit 1
+        fi
+      fi
+      local bad_syms
+      bad_syms="$(nm -u "$bin" | grep -E '(^|[[:space:]])(_os_sync_wait_on_address|__libcpp_verbose_abort)([[:space:]]|$)' || true)"
+      if [[ -n "$bad_syms" ]]; then
+        echo "Unexpected macOS 12+/13.3+/14.4+ symbol(s) in $bin:" >&2
+        printf '%s\n' "$bad_syms" >&2
+        exit 1
+      fi
+    }
+    check_darwin_binary_compat "$DYLIB"
+    check_darwin_binary_compat "$NODE_ADDON"
+
     codesign -v --strict "$DYLIB"
     codesign -v --strict "$NODE_ADDON"
 

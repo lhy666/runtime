@@ -220,7 +220,25 @@ jobs:
 
       - name: Build target
         shell: bash
-        run: scripts/embedpdf-runtime/build-target.sh "${{ matrix.target }}"
+        run: |
+          if [[ "${{ matrix.target }}" == darwin-* ]]; then
+            export MACOSX_DEPLOYMENT_TARGET="11.0"
+            export EXTRA_ARGS=$'\nmac_deployment_target="11.0"\nmac_min_system_version="11.0"'
+          fi
+          scripts/embedpdf-runtime/build-target.sh "${{ matrix.target }}"
+          if [[ "${{ matrix.target }}" == darwin-* ]]; then
+            args_gn="out/embedpdf-runtime/${{ matrix.target }}/args.gn"
+            grep -q '^mac_deployment_target="11\.0"$' "$args_gn" || {
+              echo "Expected mac_deployment_target=\"11.0\" in $args_gn" >&2
+              cat "$args_gn" >&2
+              exit 1
+            }
+            grep -q '^mac_min_system_version="11\.0"$' "$args_gn" || {
+              echo "Expected mac_min_system_version=\"11.0\" in $args_gn" >&2
+              cat "$args_gn" >&2
+              exit 1
+            }
+          fi
 
       - name: Package target
         shell: bash

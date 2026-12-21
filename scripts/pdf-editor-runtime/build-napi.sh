@@ -106,6 +106,11 @@ CMAKE_ARGS=(
   --CDPDFIUM_INCLUDE_DIR="$CMAKE_INC_DIR"
 )
 
+if [[ "$TARGET" == darwin-* ]]; then
+  export MACOSX_DEPLOYMENT_TARGET="11.0"
+  CMAKE_ARGS+=(--CDCMAKE_OSX_DEPLOYMENT_TARGET="11.0")
+fi
+
 if [[ "$TARGET" == win32-* ]]; then
   HOOK_ABS="$REPO_ABS/scripts/pdf-editor-runtime/win_delay_load_hook.cc"
   if [[ ! -f "$HOOK_ABS" ]]; then
