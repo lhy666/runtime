@@ -666,7 +666,7 @@ goes in our `public/epdf_<name>.h`, never in upstream's header. The implementati
 **Rule.** Expose native `/Root /OCProperties` OCG layer controls and ISO 32000-1 §14.8.2.2 `/Artifact` + Form XObject `/PieceInfo /ADBE_CompoundType` page decoration authoring/listing/removal (Watermark, HeaderFooter, PageNumber, Background).
 **Why.** Moves watermark/header-footer/page-number/CropBox background out of `/Annots` and ephemeral JS state into standard shared vector/image PDF page content with Acrobat/WPS decoration detection and removal.
 **Where.** `public/epdf_baidu_decorations.h`, `fpdfsdk/epdf_baidu_decorations.cpp`, `fpdfsdk/epdf_baidu_json.h`, `core/fpdfapi/parser/cpdf_parser.{h,cpp}`, `core/fpdfapi/parser/cpdf_syntax_parser.{h,cpp}`.
-**Guarded by.** Engine page-background tests and SDK watermark/header-footer/page-number integration tests.
+**Guarded by.** Engine page-background tests, SDK watermark/header-footer/page-number integration tests, and `fpdfsdk/epdf_baidu_decorations_embeddertest.cpp`.
 **When upstream touches this.** Isolated in Baidu extension files; preserve `CPDF_DocumentViewScope` read guards and COW page resource/content updates.
 
 ### baidu-flate-64bit

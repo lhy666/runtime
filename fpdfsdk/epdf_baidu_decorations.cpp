@@ -1030,6 +1030,16 @@ DrawnTextResult BuildRichTextAtBox(CPDF_AnnotFontMap* font_map,
   return out;
 }
 
+int NormalizePageRotationDegrees(const JsonValue& spec) {
+  const double raw = spec.GetNumber("pageRotation").value_or(0.0);
+  if (!std::isfinite(raw)) {
+    return 0;
+  }
+  const long quarter_turns = std::lround(raw / 90.0);
+  const int mod = static_cast<int>(((quarter_turns % 4) + 4) % 4);
+  return mod * 90;
+}
+
 RetainPtr<CPDF_Stream> BuildWatermarkFormXObject(
     CPDF_Document* doc,
     const CFX_FloatRect& crop_box,
@@ -1043,6 +1053,10 @@ RetainPtr<CPDF_Stream> BuildWatermarkFormXObject(
     CPDF_AnnotFontMap* shared_font_map) {
   const float crop_w = crop_box.Width();
   const float crop_h = crop_box.Height();
+  const int page_rotation = NormalizePageRotationDegrees(spec);
+  const bool swapped = (page_rotation == 90 || page_rotation == 270);
+  const float vis_w = swapped ? crop_h : crop_w;
+  const float vis_h = swapped ? crop_w : crop_h;
   const WideString text = spec.GetWide("text").value_or(WideString());
   const WideString family =
       spec.GetWide("fontFamily").value_or(WideString(L"Helvetica"));
@@ -1090,16 +1104,16 @@ RetainPtr<CPDF_Stream> BuildWatermarkFormXObject(
     form_xobj->SetNewFor<CPDF_Reference>("Im0", doc, img_stream->GetObjNum());
     if (image_appearance) {
       cs << "q\n";
-      WriteNum(cs, crop_w);
+      WriteNum(cs, vis_w);
       cs << " 0 0 ";
-      WriteNum(cs, crop_h);
+      WriteNum(cs, vis_h);
       cs << " 0 0 cm\n/Im0 Do\nQ\n";
     } else {
-      const float draw_w = crop_w * image_scale;
+      const float draw_w = vis_w * image_scale;
       const float draw_h =
           draw_w * static_cast<float>(img_h) / static_cast<float>(img_w);
-      const float dx = (crop_w - draw_w) * 0.5f;
-      const float dy = (crop_h - draw_h) * 0.5f;
+      const float dx = (vis_w - draw_w) * 0.5f;
+      const float dy = (vis_h - draw_h) * 0.5f;
       cs << "q\n";
       WriteNum(cs, draw_w);
       cs << " 0 0 ";
@@ -1121,7 +1135,7 @@ RetainPtr<CPDF_Stream> BuildWatermarkFormXObject(
           shared_font_map, text, family, 700, 100.0f, color, 1, 100000.0f,
           300.0f, CPDF_Annot::VerticalAlignment::kTop, true);
       const float measured_w = std::max(1.0f, probe.width);
-      font_size = std::clamp((crop_w * 65.0f) / measured_w, 8.0f, 160.0f);
+      font_size = std::clamp((vis_w * 65.0f) / measured_w, 8.0f, 160.0f);
     }
     DrawnTextResult text_draw = BuildRichTextAtBox(
         shared_font_map, text, family, 700, font_size, color, 1, 100000.0f,
@@ -1164,16 +1178,16 @@ RetainPtr<CPDF_Stream> BuildWatermarkFormXObject(
     };
 
     if (pattern == "single") {
-      emit_stamp_at(crop_w * 0.5f, crop_h * 0.5f);
+      emit_stamp_at(vis_w * 0.5f, vis_h * 0.5f);
     } else {
       const float step_x = std::max(160.0f, label_w + 90.0f);
       const float step_y = std::max(110.0f, font_size * 3.6f);
       int row = 0;
-      for (float y_down = step_y * 0.5f; y_down < crop_h;
+      for (float y_down = step_y * 0.5f; y_down < vis_h;
            ++row, y_down += step_y) {
-        const float y_pdf = crop_h - y_down;
+        const float y_pdf = vis_h - y_down;
         const float x_start = step_x * 0.5f + ((row % 2) * step_x * 0.5f);
-        for (float x = x_start; x < crop_w; x += step_x) {
+        for (float x = x_start; x < vis_w; x += step_x) {
           emit_stamp_at(x, y_pdf);
         }
       }
@@ -1194,15 +1208,43 @@ RetainPtr<CPDF_Stream> BuildWatermarkFormXObject(
   RetainPtr<CPDF_Array> bbox = form_dict->SetNewFor<CPDF_Array>("BBox");
   bbox->AppendNew<CPDF_Number>(0.0f);
   bbox->AppendNew<CPDF_Number>(0.0f);
-  bbox->AppendNew<CPDF_Number>(crop_w);
-  bbox->AppendNew<CPDF_Number>(crop_h);
+  bbox->AppendNew<CPDF_Number>(vis_w);
+  bbox->AppendNew<CPDF_Number>(vis_h);
   RetainPtr<CPDF_Array> mat = form_dict->SetNewFor<CPDF_Array>("Matrix");
-  mat->AppendNew<CPDF_Number>(1.0f);
-  mat->AppendNew<CPDF_Number>(0.0f);
-  mat->AppendNew<CPDF_Number>(0.0f);
-  mat->AppendNew<CPDF_Number>(1.0f);
-  mat->AppendNew<CPDF_Number>(crop_box.left);
-  mat->AppendNew<CPDF_Number>(crop_box.bottom);
+  switch (page_rotation) {
+    case 90:
+      mat->AppendNew<CPDF_Number>(0.0f);
+      mat->AppendNew<CPDF_Number>(1.0f);
+      mat->AppendNew<CPDF_Number>(-1.0f);
+      mat->AppendNew<CPDF_Number>(0.0f);
+      mat->AppendNew<CPDF_Number>(crop_box.right);
+      mat->AppendNew<CPDF_Number>(crop_box.bottom);
+      break;
+    case 180:
+      mat->AppendNew<CPDF_Number>(-1.0f);
+      mat->AppendNew<CPDF_Number>(0.0f);
+      mat->AppendNew<CPDF_Number>(0.0f);
+      mat->AppendNew<CPDF_Number>(-1.0f);
+      mat->AppendNew<CPDF_Number>(crop_box.right);
+      mat->AppendNew<CPDF_Number>(crop_box.top);
+      break;
+    case 270:
+      mat->AppendNew<CPDF_Number>(0.0f);
+      mat->AppendNew<CPDF_Number>(-1.0f);
+      mat->AppendNew<CPDF_Number>(1.0f);
+      mat->AppendNew<CPDF_Number>(0.0f);
+      mat->AppendNew<CPDF_Number>(crop_box.left);
+      mat->AppendNew<CPDF_Number>(crop_box.top);
+      break;
+    default:
+      mat->AppendNew<CPDF_Number>(1.0f);
+      mat->AppendNew<CPDF_Number>(0.0f);
+      mat->AppendNew<CPDF_Number>(0.0f);
+      mat->AppendNew<CPDF_Number>(1.0f);
+      mat->AppendNew<CPDF_Number>(crop_box.left);
+      mat->AppendNew<CPDF_Number>(crop_box.bottom);
+      break;
+  }
   form_dict->SetFor("Resources", std::move(res));
   AttachPieceInfo(doc, form_dict.Get(), "Watermark", baidu_json);
 
@@ -1670,7 +1712,11 @@ bool ApplyDecorationsWithImageStream(
     if (parsed.kind == "watermark" || parsed.kind == "background") {
       artifact_subtype =
           parsed.kind == "watermark" ? "Watermark" : "Background";
-      const std::string key = MakeBoxCacheKey(crop_box);
+      const std::string key =
+          parsed.kind == "watermark"
+              ? MakeBoxCacheKey(crop_box) + ":" +
+                    std::to_string(NormalizePageRotationDegrees(parsed.spec))
+              : MakeBoxCacheKey(crop_box);
       auto it = shared_forms.find(key);
       if (it != shared_forms.end()) {
         form_stream = it->second;

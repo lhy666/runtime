@@ -167,7 +167,7 @@ case "$TARGET" in
         fi
       fi
       local bad_syms
-      bad_syms="$(nm -u "$bin" | grep -E '(^|[[:space:]])(_os_sync_wait_on_address|__libcpp_verbose_abort)([[:space:]]|$)' || true)"
+      bad_syms="$(nm -u "$bin" | grep -E '(^|[[:space:]])_os_sync_wait_on_address([[:space:]]|$)|__libcpp_verbose_abort' || true)"
       if [[ -n "$bad_syms" ]]; then
         echo "Unexpected macOS 12+/13.3+/14.4+ symbol(s) in $bin:" >&2
         printf '%s\n' "$bad_syms" >&2
