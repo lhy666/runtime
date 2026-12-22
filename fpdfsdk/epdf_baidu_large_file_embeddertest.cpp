@@ -33,6 +33,7 @@
 #include "core/fpdfapi/parser/cpdf_document.h"
 #include "core/fpdfapi/parser/cpdf_name.h"
 #include "core/fpdfapi/parser/cpdf_number.h"
+#include "core/fpdfapi/parser/cpdf_reference.h"
 #include "core/fpdfapi/parser/cpdf_security_handler.h"
 #include "core/fpdfapi/parser/cpdf_stream.h"
 #include "core/fpdfapi/parser/cpdf_string.h"
@@ -2470,6 +2471,437 @@ TEST_F(EPDFBaiduLargeFileEmbedderTest,
       EXPECT_EQ(1, FPDFPage_GetAnnotCount(p0.get()));
       EXPECT_TRUE(render_has_non_white(p0.get()));
     }
+    combined_doc.reset();
+
+    layer.reset();
+    EPDF_ReleaseBaseDocument(base);
+  }
+}
+
+TEST_F(EPDFBaiduLargeFileEmbedderTest,
+       FourPointThreeGiBCumulativeAsciiXRefFor32BitXRefStreamViewers) {
+  ScopedTempDir tmp;
+  ASSERT_TRUE(tmp.IsValid());
+
+  auto append_be48 = [](std::vector<uint8_t>* out, uint64_t v) {
+    for (int shift = 40; shift >= 0; shift -= 8) {
+      out->push_back(static_cast<uint8_t>((v >> shift) & 0xff));
+    }
+  };
+  auto render_has_non_white = [](FPDF_PAGE page) -> bool {
+    constexpr int kW = 64;
+    constexpr int kH = 64;
+    ScopedFPDFBitmap bmp(FPDFBitmap_Create(kW, kH, 0));
+    if (!bmp) {
+      return false;
+    }
+    FPDFBitmap_FillRect(bmp.get(), 0, 0, kW, kH, 0xffffffff);
+    FPDF_RenderPageBitmap(bmp.get(), page, 0, 0, kW, kH, 0, 0);
+    const uint8_t* buf =
+        static_cast<const uint8_t*>(FPDFBitmap_GetBuffer(bmp.get()));
+    const int stride = FPDFBitmap_GetStride(bmp.get());
+    for (int y = 0; y < kH; ++y) {
+      for (int x = 0; x < kW; ++x) {
+        const size_t off = static_cast<size_t>(y) * stride + x * 4;
+        if (buf[off] != 255 || buf[off + 1] != 255 || buf[off + 2] != 255) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+  auto overwrite_range_with_spaces = [](const std::string& path,
+                                        uint64_t offset,
+                                        size_t len) -> bool {
+    int fd = open(path.c_str(), O_RDWR);
+    if (fd < 0) {
+      return false;
+    }
+    std::string spaces(len, ' ');
+    const bool ok =
+        WriteAllAt(fd, static_cast<off_t>(offset), spaces.data(), spaces.size());
+    close(fd);
+    return ok;
+  };
+
+  // Part A: Unsigned ~4.294955 GiB /Type/XRef/W[1 6 2] + /Type/ObjStm 2-page
+  // sparse base, importing a 2-page donor PDF whose stream bytes cross 4 GiB.
+  {
+    constexpr uint64_t kTailOffset = 4294955000ULL;
+    const std::string base_path = tmp.Child("base_4g_xrefstm.pdf");
+    const std::string donor_path = tmp.Child("donor_cross_4g.pdf");
+    const std::string delta_path = tmp.Child("delta_4g_xrefstm.bin");
+    const std::string artifact_path = tmp.Child("artifact_4g_xrefstm.lyr");
+    const std::string combined_path = tmp.Child("combined_4g_xrefstm.pdf");
+
+    const char* kContent = "0 0 0 rg 50 50 300 300 re f\n";
+    const size_t content_len = strlen(kContent);
+
+    // Put object 4 (untouched page 1 dict) inside ObjStm 5.
+    const std::string obj4_body =
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 7 0 R >>";
+    const std::string objstm_header = "4 0 ";
+    const std::string objstm_data = objstm_header + obj4_body;
+
+    std::string tail;
+    const uint64_t off1 = kTailOffset + tail.size();
+    tail += "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n";
+    const uint64_t off2 = kTailOffset + tail.size();
+    tail += "2 0 obj\n<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>\nendobj\n";
+    const uint64_t off3 = kTailOffset + tail.size();
+    tail +=
+        "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+        "/Contents 6 0 R >>\nendobj\n";
+    const uint64_t off5 = kTailOffset + tail.size();
+    tail += "5 0 obj\n<< /Type /ObjStm /N 1 /First " +
+            std::to_string(objstm_header.size()) + " /Length " +
+            std::to_string(objstm_data.size()) + " >>\nstream\n" + objstm_data +
+            "\nendstream\nendobj\n";
+    const uint64_t off6 = kTailOffset + tail.size();
+    tail += "6 0 obj\n<< /Length " + std::to_string(content_len) +
+            " >>\nstream\n" + kContent + "endstream\nendobj\n";
+    const uint64_t off7 = kTailOffset + tail.size();
+    tail += "7 0 obj\n<< /Length " + std::to_string(content_len) +
+            " >>\nstream\n" + kContent + "endstream\nendobj\n";
+    const uint64_t xref_offset = kTailOffset + tail.size();
+    ASSERT_LT(xref_offset, 0xffffffffULL);
+
+    // Build /Type/XRef/W[1 6 2]/Index[0 9] for objects 0..8.
+    std::vector<uint8_t> xref_bytes;
+    auto push_entry = [&](uint8_t type, uint64_t f2, uint16_t f3) {
+      xref_bytes.push_back(type);
+      append_be48(&xref_bytes, f2);
+      AppendUint16BE(&xref_bytes, f3);
+    };
+    push_entry(0, 0, 65535);
+    push_entry(1, off1, 0);
+    push_entry(1, off2, 0);
+    push_entry(1, off3, 0);
+    push_entry(2, 5, 0);  // object 4 compressed in ObjStm 5 index 0
+    push_entry(1, off5, 0);
+    push_entry(1, off6, 0);
+    push_entry(1, off7, 0);
+    push_entry(1, xref_offset, 0);
+
+    char hdr[256];
+    snprintf(hdr, sizeof(hdr),
+             "8 0 obj << /Type /XRef /Size 9 /Root 1 0 R /W [1 6 2] /Index "
+             "[0 9] /Length %zu >>stream\r\n",
+             xref_bytes.size());
+    const size_t base_xref_hdr_len = strlen(hdr);
+    tail += hdr;
+    tail.append(reinterpret_cast<const char*>(xref_bytes.data()),
+                xref_bytes.size());
+    tail += "\r\nendstream\r\nendobj\r\nstartxref\r\n" +
+            std::to_string(xref_offset) + "\r\n%%EOF\r\n";
+    const uint64_t file_size = kTailOffset + tail.size();
+    ASSERT_LT(file_size, 0xffffffffULL);
+
+    int fd = open(base_path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+    ASSERT_GE(fd, 0);
+    static constexpr char kHeader[] = "%PDF-1.7\n%\xe2\xe3\xcf\xd3\n";
+    ASSERT_TRUE(WriteAllAt(fd, 0, kHeader, sizeof(kHeader) - 1));
+    ASSERT_TRUE(WriteAllAt(fd, static_cast<off_t>(kTailOffset), tail.data(),
+                           tail.size()));
+    close(fd);
+    ASSERT_TRUE(CloneSparseLargePdf(base_path, combined_path, kTailOffset,
+                                    file_size));
+
+    // Create a 2-page donor PDF with ~32 KiB of harmless comment padding in
+    // each page's content stream so importing pushes donor objects across 4 GiB.
+    {
+      std::string donor_content(kContent);
+      donor_content += std::string(16 * 1024, ' ');
+      donor_content += "\n0 0 0 rg 50 50 300 300 re f\n";
+      std::string d;
+      d += "%PDF-1.5\n%\xe2\xe3\xcf\xd3\n";
+      const uint64_t do1 = d.size();
+      d += "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n";
+      const uint64_t do2 = d.size();
+      d += "2 0 obj\n<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>\nendobj\n";
+      const uint64_t do3 = d.size();
+      d +=
+          "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+          "/Contents 5 0 R >>\nendobj\n";
+      const uint64_t do4 = d.size();
+      d +=
+          "4 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+          "/Contents 6 0 R >>\nendobj\n";
+      const uint64_t do5 = d.size();
+      d += "5 0 obj\n<< /Length " + std::to_string(donor_content.size()) +
+           " >>\nstream\n" + donor_content + "endstream\nendobj\n";
+      const uint64_t do6 = d.size();
+      d += "6 0 obj\n<< /Length " + std::to_string(donor_content.size()) +
+           " >>\nstream\n" + donor_content + "endstream\nendobj\n";
+      const uint64_t dxref = d.size();
+      d += "xref\r\n0 7\r\n0000000000 65535 f\r\n";
+      for (uint64_t off : {do1, do2, do3, do4, do5, do6}) {
+        d += Format10Digit(off) + " 00000 n\r\n";
+      }
+      d += "trailer\r\n<< /Size 7 /Root 1 0 R >>\r\nstartxref\r\n" +
+           std::to_string(dxref) + "\r\n%%EOF\r\n";
+      int dfd = open(donor_path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+      ASSERT_GE(dfd, 0);
+      ASSERT_TRUE(WriteAllAt(dfd, 0, d.data(), d.size()));
+      close(dfd);
+    }
+
+    EPDF_BASE_DOCUMENT base =
+        EPDFBaidu_LoadBaseDocumentFromPath(base_path.c_str(), nullptr);
+    ASSERT_TRUE(base);
+    constexpr std::array<uint8_t, 32> kPresetShaA = {4};
+    EPDF_SetBaseDocumentSha256(base, kPresetShaA.data());
+    EPDFLayerOpenStatus open_status = EPDFLayerOpenStatus_kOpenFailed;
+    ScopedFPDFDocument layer(
+        EPDFLayer_OpenLayer(base, nullptr, nullptr, &open_status));
+    ASSERT_TRUE(layer);
+    EXPECT_EQ(2, FPDF_GetPageCount(layer.get()));
+
+    ScopedFPDFDocument donor_doc(
+        FPDF_LoadDocument(donor_path.c_str(), nullptr));
+    ASSERT_TRUE(donor_doc);
+    ASSERT_TRUE(EPDFBaidu_ImportPagesDetached(layer.get(), donor_doc.get(),
+                                              nullptr, 0, /*index=*/0,
+                                              nullptr));
+    donor_doc.reset();
+    EXPECT_EQ(4, FPDF_GetPageCount(layer.get()));
+
+    // Verify CPDF_Creator::object_offsets() excludes untouched kNormal base
+    // objects while materializing compressed object 4 and emitting ASCII xref.
+    auto check_stream = pdfium::MakeRetain<StringArchiveWriteStream>();
+    std::map<uint32_t, FX_FILESIZE> emitted_offsets;
+    FX_FILESIZE creator_xref_start = 0;
+    {
+      CPDF_Creator creator(CPDFDocumentFromFPDFDocument(layer.get()),
+                           check_stream);
+      ASSERT_TRUE(creator.Create(
+          Mask<CPDF_Creator::CreateFlags>{
+              CPDF_Creator::CreateFlags::kIncremental,
+              CPDF_Creator::CreateFlags::kIncrementalAppendOnly},
+          17));
+      emitted_offsets = creator.object_offsets();
+      creator_xref_start = creator.xref_start();
+    }
+    EXPECT_GT(static_cast<uint64_t>(creator_xref_start), 0xffffffffULL);
+    EXPECT_EQ(0u, emitted_offsets.count(3u));
+    EXPECT_EQ(0u, emitted_offsets.count(6u));
+    EXPECT_EQ(0u, emitted_offsets.count(7u));
+    EXPECT_EQ(1u, emitted_offsets.count(4u));
+    EXPECT_NE(check_stream->data().find("xref\r\n0 "), std::string::npos);
+    EXPECT_EQ(check_stream->data().find("/Type/XRef"), std::string::npos);
+    EXPECT_EQ(check_stream->data().find("/Prev "), std::string::npos);
+    EXPECT_NE(check_stream->data().find(Format10Digit(off3) + " 00000 n\r\n"),
+              std::string::npos);
+    EXPECT_NE(check_stream->data().find(Format10Digit(off6) + " 00000 n\r\n"),
+              std::string::npos);
+    EXPECT_NE(check_stream->data().find(Format10Digit(off7) + " 00000 n\r\n"),
+              std::string::npos);
+    EXPECT_NE(check_stream->data().find(
+                  Format10Digit(emitted_offsets[4u]) + " 00000 n\r\n"),
+              std::string::npos);
+
+    int save_status = -1;
+    FPDF_BOOL changed = false;
+    ASSERT_TRUE(EPDFBaidu_SaveLayerDeltaToPathEx(
+        layer.get(), delta_path.c_str(), /*append=*/false, &save_status,
+        &changed));
+    EXPECT_EQ(EPDFLayerSaveStatus_kSuccess, save_status);
+    ASSERT_TRUE(changed);
+    const std::string delta_bytes = ReadWholeFile(delta_path);
+    EXPECT_NE(delta_bytes.find("xref\r\n0 "), std::string::npos);
+    EXPECT_EQ(delta_bytes.find("/Type/XRef"), std::string::npos);
+    EXPECT_EQ(delta_bytes.find("/Prev "), std::string::npos);
+
+    ASSERT_TRUE(EPDFBaidu_SaveLayerDeltaToPathEx(
+        layer.get(), combined_path.c_str(), /*append=*/true, &save_status,
+        &changed));
+    EXPECT_EQ(EPDFLayerSaveStatus_kSuccess, save_status);
+    ASSERT_TRUE(EPDFBaidu_SaveLayerArtifactToPathEx(
+        layer.get(), artifact_path.c_str(), &save_status, &changed));
+    EXPECT_EQ(EPDFLayerSaveStatus_kSuccess, save_status);
+
+    // Corrupt the old base XRef stream header in combined_path to prove
+    // standalone readers rely solely on the cumulative 10-digit ASCII xref.
+    ASSERT_TRUE(overwrite_range_with_spaces(combined_path, xref_offset,
+                                            base_xref_hdr_len));
+
+    ScopedFPDFDocument combined_doc(
+        FPDF_LoadDocument(combined_path.c_str(), nullptr));
+    ASSERT_TRUE(combined_doc);
+    EXPECT_EQ(4, FPDF_GetPageCount(combined_doc.get()));
+    CPDF_Parser* combined_parser =
+        CPDFDocumentFromFPDFDocument(combined_doc.get())->GetParser();
+    ASSERT_TRUE(combined_parser);
+    EXPECT_FALSE(combined_parser->xref_table_rebuilt());
+    EXPECT_FALSE(combined_parser->IsXRefStream());
+    EXPECT_EQ(1u, combined_parser->GetCrossRefSections().size());
+    for (int i = 0; i < 4; ++i) {
+      ScopedFPDFPage page(FPDF_LoadPage(combined_doc.get(), i));
+      ASSERT_TRUE(page) << "page " << i;
+      EXPECT_TRUE(render_has_non_white(page.get())) << "page " << i;
+    }
+    combined_doc.reset();
+
+    // Verify artifact reopening over the original base still yields 4 pages.
+    const std::string artifact_bytes = ReadWholeFile(artifact_path);
+    FPDF_FILEACCESS artifact_access = {};
+    artifact_access.m_FileLen = artifact_bytes.size();
+    artifact_access.m_Param = const_cast<char*>(artifact_bytes.data());
+    artifact_access.m_GetBlock = [](void* param, unsigned long pos,
+                                    unsigned char* buf,
+                                    unsigned long size) -> int {
+      memcpy(buf, static_cast<const char*>(param) + pos, size);
+      return 1;
+    };
+    ScopedFPDFDocument reopened_artifact(EPDFLayer_OpenLayerArtifact(
+        base, &artifact_access, nullptr, &open_status));
+    ASSERT_TRUE(reopened_artifact);
+    EXPECT_EQ(EPDFLayerOpenStatus_kSuccess, open_status);
+    EXPECT_EQ(4, FPDF_GetPageCount(reopened_artifact.get()));
+    reopened_artifact.reset();
+
+    layer.reset();
+    EPDF_ReleaseBaseDocument(base);
+  }
+
+  // Part B: Already-signed ~4.294955 GiB /Type/XRef base edited across 4 GiB
+  // must keep /Type/XRef/W[0 8 2] and /Prev so signature revision chains stay
+  // intact.
+  {
+    constexpr uint64_t kTailOffset = 4294955000ULL;
+    const std::string base_path = tmp.Child("base_4g_signed_xrefstm.pdf");
+    const std::string delta_path = tmp.Child("delta_4g_signed_xrefstm.bin");
+    const std::string combined_path =
+        tmp.Child("combined_4g_signed_xrefstm.pdf");
+
+    const char* kContent = "0 0 0 rg 50 50 300 300 re f\n";
+    const size_t content_len = strlen(kContent);
+    const std::string padding(16 * 1024, ' ');
+
+    std::string tail;
+    const uint64_t off1 = kTailOffset + tail.size();
+    tail +=
+        "1 0 obj\n<< /Type /Catalog /Pages 2 0 R "
+        "/AcroForm << /SigFlags 3 /Fields [6 0 R] >> >>\nendobj\n";
+    const uint64_t off2 = kTailOffset + tail.size();
+    tail += "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n";
+    const uint64_t off3 = kTailOffset + tail.size();
+    tail +=
+        "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+        "/Contents 4 0 R >>\nendobj\n";
+    const uint64_t off4 = kTailOffset + tail.size();
+    tail += "4 0 obj\n<< /Length " + std::to_string(content_len) +
+            " >>\nstream\n" + kContent + "endstream\nendobj\n";
+    const uint64_t off6 = kTailOffset + tail.size();
+    tail += "6 0 obj\n<< /FT /Sig /T (Sig1) /V 7 0 R >>\nendobj\n";
+    const uint64_t off7 = kTailOffset + tail.size();
+    tail +=
+        "7 0 obj\n<< /Type /Sig /Filter /Adobe.PPKLite "
+        "/SubFilter /adbe.pkcs7.detached /ByteRange [0 64 128 64] "
+        "/Contents <01020304> >>\nendobj\n";
+    const uint64_t xref_offset = kTailOffset + tail.size();
+    ASSERT_LT(xref_offset, 0xffffffffULL);
+
+    std::vector<uint8_t> xref_bytes;
+    auto push_entry = [&](uint8_t type, uint64_t f2, uint16_t f3) {
+      xref_bytes.push_back(type);
+      append_be48(&xref_bytes, f2);
+      AppendUint16BE(&xref_bytes, f3);
+    };
+    push_entry(0, 5, 65535);
+    push_entry(1, off1, 0);
+    push_entry(1, off2, 0);
+    push_entry(1, off3, 0);
+    push_entry(1, off4, 0);
+    push_entry(0, 0, 0);
+    push_entry(1, off6, 0);
+    push_entry(1, off7, 0);
+    push_entry(1, xref_offset, 0);
+
+    char hdr[256];
+    snprintf(hdr, sizeof(hdr),
+             "8 0 obj << /Type /XRef /Size 9 /Root 1 0 R /W [1 6 2] /Index "
+             "[0 9] /Length %zu >>stream\r\n",
+             xref_bytes.size());
+    tail += hdr;
+    tail.append(reinterpret_cast<const char*>(xref_bytes.data()),
+                xref_bytes.size());
+    tail += "\r\nendstream\r\nendobj\r\nstartxref\r\n" +
+            std::to_string(xref_offset) + "\r\n%%EOF\r\n";
+    const uint64_t file_size = kTailOffset + tail.size();
+    ASSERT_LT(file_size, 0xffffffffULL);
+
+    int fd = open(base_path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+    ASSERT_GE(fd, 0);
+    static constexpr char kHeader[] = "%PDF-1.7\n%\xe2\xe3\xcf\xd3\n";
+    ASSERT_TRUE(WriteAllAt(fd, 0, kHeader, sizeof(kHeader) - 1));
+    ASSERT_TRUE(WriteAllAt(fd, static_cast<off_t>(kTailOffset), tail.data(),
+                           tail.size()));
+    close(fd);
+    ASSERT_TRUE(CloneSparseLargePdf(base_path, combined_path, kTailOffset,
+                                    file_size));
+
+    EPDF_BASE_DOCUMENT base =
+        EPDFBaidu_LoadBaseDocumentFromPath(base_path.c_str(), nullptr);
+    ASSERT_TRUE(base);
+    constexpr std::array<uint8_t, 32> kPresetShaB = {5};
+    EPDF_SetBaseDocumentSha256(base, kPresetShaB.data());
+    EPDFLayerOpenStatus open_status = EPDFLayerOpenStatus_kOpenFailed;
+    ScopedFPDFDocument layer(
+        EPDFLayer_OpenLayer(base, nullptr, nullptr, &open_status));
+    ASSERT_TRUE(layer);
+    EXPECT_EQ(1, FPDF_GetPageCount(layer.get()));
+
+    ASSERT_TRUE(EPDFLayer_BeginTransaction(layer.get()));
+    {
+      ScopedFPDFPage page(FPDF_LoadPage(layer.get(), 0));
+      ASSERT_TRUE(page);
+      FPDF_PAGEOBJECT rect = FPDFPageObj_CreateNewRect(10, 10, 50, 50);
+      ASSERT_TRUE(rect);
+      FPDFPage_InsertObject(page.get(), rect);
+      ASSERT_TRUE(FPDFPage_GenerateContent(page.get()));
+      // Ensure modified page content pushes delta past 4 GiB.
+      CPDF_Document* cpdf_doc = CPDFDocumentFromFPDFDocument(layer.get());
+      RetainPtr<CPDF_Dictionary> dict =
+          cpdf_doc->NewIndirect<CPDF_Dictionary>();
+      dict->SetNewFor<CPDF_String>("Pad", ByteString(padding.c_str()));
+      RetainPtr<CPDF_Dictionary> page_dict =
+          cpdf_doc->GetMutablePageDictionary(0);
+      page_dict->SetNewFor<CPDF_Reference>("PadRef", cpdf_doc,
+                                           dict->GetObjNum());
+    }
+    ASSERT_TRUE(EPDFLayer_CommitTransaction(layer.get()));
+
+    int save_status = -1;
+    FPDF_BOOL changed = false;
+    ASSERT_TRUE(EPDFBaidu_SaveLayerDeltaToPathEx(
+        layer.get(), delta_path.c_str(), /*append=*/false, &save_status,
+        &changed));
+    EXPECT_EQ(EPDFLayerSaveStatus_kSuccess, save_status);
+    ASSERT_TRUE(changed);
+    const std::string delta_bytes = ReadWholeFile(delta_path);
+    EXPECT_NE(delta_bytes.find("/Type/XRef/W[0 8 2]/Index["),
+              std::string::npos);
+    EXPECT_NE(delta_bytes.find("/Prev " + std::to_string(xref_offset)),
+              std::string::npos);
+
+    ASSERT_TRUE(EPDFBaidu_SaveLayerDeltaToPathEx(
+        layer.get(), combined_path.c_str(), /*append=*/true, &save_status,
+        &changed));
+    EXPECT_EQ(EPDFLayerSaveStatus_kSuccess, save_status);
+
+    ScopedFPDFDocument combined_doc(
+        FPDF_LoadDocument(combined_path.c_str(), nullptr));
+    ASSERT_TRUE(combined_doc);
+    EXPECT_EQ(1, FPDF_GetPageCount(combined_doc.get()));
+    CPDF_Parser* combined_parser =
+        CPDFDocumentFromFPDFDocument(combined_doc.get())->GetParser();
+    ASSERT_TRUE(combined_parser);
+    EXPECT_FALSE(combined_parser->xref_table_rebuilt());
+    const auto& sections = combined_parser->GetCrossRefSections();
+    ASSERT_EQ(2u, sections.size());
+    EXPECT_EQ(static_cast<FX_FILESIZE>(xref_offset), sections[0].offset);
+    EXPECT_EQ(static_cast<FX_FILESIZE>(xref_offset), sections[1].prev_offset);
     combined_doc.reset();
 
     layer.reset();

@@ -164,6 +164,14 @@ class CPDF_Creator final : public CPDF_WriteContext {
   // viewers still resolve all untouched base objects.
   bool CanFlattenIncrementalAsciiXRef() const;
   bool CanFlattenIncrementalXRefStream32() const;
+#if defined(ARCH_CPU_64_BITS)
+  enum class FlattenXRefStreamAsciiResult {
+    kNotApplicable,
+    kFlattened,
+    kArchiveError,
+  };
+  FlattenXRefStreamAsciiResult TryPrepareFlattenXRefStreamToAscii();
+#endif
   bool HasExistingSignature() const;
   // EmbedPDF(save-generations): the creator as CPDF_WriteContext, and
   // references written with their generations.
@@ -207,6 +215,10 @@ class CPDF_Creator final : public CPDF_WriteContext {
   // EmbedPDF(baidu-large-file-64bit): set when xref_start_ exceeds 10 decimal
   // digits (~9.31 GiB) so Stage 4 writes a 64-bit /Type/XRef stream.
   bool force_64bit_xref_stream_ = false;
+  // EmbedPDF(baidu-large-file-64bit): set when an unsigned (4 GiB, 9.31 GiB]
+  // incremental XRef-stream save is flattened to a cumulative 10-digit ASCII
+  // xref table without /Prev for 32-bit XRef-stream viewers.
+  bool flatten_xref_stream_to_ascii_ = false;
   FX_FILESIZE testing_start_offset_ = 0;
 #endif
   // EmbedPDF(baidu-large-file-64bit): cached once in WriteDoc_Stage3() to

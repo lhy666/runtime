@@ -519,7 +519,8 @@ bool CPDF_Creator::CheckEmittedOffset(FX_FILESIZE offset) {
   }
   const bool using_xref_stream =
       force_64bit_xref_stream_ ||
-      (is_incremental_ && parser_ && parser_->IsXRefStream());
+      (is_incremental_ && parser_ && parser_->IsXRefStream() &&
+       !flatten_xref_stream_to_ascii_);
   if (using_xref_stream || offset <= kMaxTenDigitXrefOffset) {
     return true;
   }
@@ -737,14 +738,110 @@ bool CPDF_Creator::HasExistingSignature() const {
                      parser_->GetRootObjNum())) {
     return true;
   }
-  if (trailer_ && trailer_->root_number() &&
+  // EmbedPDF(baidu-large-file-64bit): CPDF_SaveTrailer::root_number() is 0 when
+  // /Root is copied from the combined trailer, so read the effective root
+  // object number directly from document_->GetRoot() first.
+  const uint32_t effective_root =
+      (document_ && document_->GetRoot())
+          ? document_->GetRoot()->GetObjNum()
+          : (trailer_ ? trailer_->root_number() : 0);
+  if (effective_root &&
       HasSignedSignatureFromRoot(document_.get(),
                                  CPDF_SaveObjectReader::Version::kEffective,
-                                 trailer_->root_number())) {
+                                 effective_root)) {
     return true;
   }
   return false;
 }
+
+#if defined(ARCH_CPU_64_BITS)
+// EmbedPDF(baidu-large-file-64bit): flatten unsigned (4 GiB, 9.31 GiB]
+// incremental XRef-stream saves to a self-contained cumulative 10-digit ASCII
+// xref table without /Prev. Upstream 32-bit XRef-stream parsers truncate
+// /W[0 8 2] offsets modulo 2^32, whereas their ASCII xref parser reads 10-digit
+// offsets via 64-bit FXSYS_atoi64(). Any untouched ObjStm-compressed objects
+// are materialized directly into the delta so no /Prev chain is needed.
+CPDF_Creator::FlattenXRefStreamAsciiResult
+CPDF_Creator::TryPrepareFlattenXRefStreamToAscii() {
+  if (!is_incremental_ || !parser_ || !parser_->IsXRefStream() ||
+      require_new_changing_id_ || force_64bit_xref_stream_) {
+    return FlattenXRefStreamAsciiResult::kNotApplicable;
+  }
+  const FX_FILESIZE pre_xref_offset = archive_->CurrentOffset();
+  if (pre_xref_offset < 0 || pre_xref_offset > kMaxTenDigitXrefOffset) {
+    return FlattenXRefStreamAsciiResult::kNotApplicable;
+  }
+  bool exceeds_4gib = pre_xref_offset > kMaxFourByteXrefOffset;
+  if (!exceeds_4gib) {
+    for (const auto& [objnum, offset] : object_offsets_) {
+      (void)objnum;
+      if (offset > kMaxFourByteXrefOffset) {
+        exceeds_4gib = true;
+        break;
+      }
+    }
+  }
+  if (!exceeds_4gib) {
+    return FlattenXRefStreamAsciiResult::kNotApplicable;
+  }
+  const CPDF_CrossRefTable* base_table = parser_->GetCrossRefTable();
+  if (!base_table) {
+    return FlattenXRefStreamAsciiResult::kNotApplicable;
+  }
+  const uint32_t max_obj_num = std::max(last_obj_num_, parser_->GetLastObjNum());
+  if (max_obj_num == std::numeric_limits<uint32_t>::max()) {
+    return FlattenXRefStreamAsciiResult::kNotApplicable;
+  }
+  std::vector<uint32_t> compressed_objnums;
+  for (const auto& [objnum, info] : base_table->objects_info()) {
+    if (pdfium::Contains(object_offsets_, objnum)) {
+      continue;
+    }
+    if (info.type == CPDF_CrossRefTable::ObjectType::kNormal) {
+      if (info.pos < 0 || info.pos > kMaxTenDigitXrefOffset) {
+        return FlattenXRefStreamAsciiResult::kNotApplicable;
+      }
+    } else if (info.type == CPDF_CrossRefTable::ObjectType::kCompressed) {
+      compressed_objnums.push_back(objnum);
+    }
+  }
+  if (HasExistingSignature()) {
+    return FlattenXRefStreamAsciiResult::kNotApplicable;
+  }
+  if (!compressed_objnums.empty()) {
+    CPDF_DocumentViewScope view(document_);
+    CPDF_SaveObjectReader effective_reader(document_);
+    // Pass 1: validate every compressed base object before emitting bytes.
+    for (uint32_t objnum : compressed_objnums) {
+      if (!effective_reader.Read(objnum)) {
+        return FlattenXRefStreamAsciiResult::kNotApplicable;
+      }
+    }
+    // Pass 2: stream compressed objects out as standalone indirect objects.
+    for (uint32_t objnum : compressed_objnums) {
+      const FX_FILESIZE off = archive_->CurrentOffset();
+      if (off < 0 || off > kMaxTenDigitXrefOffset) {
+        return FlattenXRefStreamAsciiResult::kNotApplicable;
+      }
+      RetainPtr<const CPDF_Object> obj = effective_reader.Read(objnum);
+      if (!obj) {
+        return FlattenXRefStreamAsciiResult::kNotApplicable;
+      }
+      if (!WriteIndirectObj(objnum, obj.Get())) {
+        failure_reason_ = FailureReason::kArchiveError;
+        return FlattenXRefStreamAsciiResult::kArchiveError;
+      }
+      object_offsets_[objnum] = off;
+      last_obj_num_ = std::max(last_obj_num_, objnum);
+    }
+    const FX_FILESIZE post_offset = archive_->CurrentOffset();
+    if (post_offset < 0 || post_offset > kMaxTenDigitXrefOffset) {
+      return FlattenXRefStreamAsciiResult::kNotApplicable;
+    }
+  }
+  return FlattenXRefStreamAsciiResult::kFlattened;
+}
+#endif
 
 // EmbedPDF(baidu-large-file-64bit): flatten (2 GiB, 4 GiB] incremental XRef
 // streams to /W[1 4 2] without /Prev because upstream PDFium rejects negative
@@ -997,23 +1094,46 @@ CPDF_Creator::Stage CPDF_Creator::WriteDoc_Stage3() {
       stage_ = Stage::kComplete100;
       return stage_;
     }
+#if defined(ARCH_CPU_64_BITS)
+    // EmbedPDF(baidu-large-file-64bit): flatten unsigned (4 GiB, 9.31 GiB]
+    // XRef-stream saves to cumulative 10-digit ASCII xref without /Prev so
+    // 32-bit XRef-stream viewers do not truncate > 4 GiB offsets.
+    const FlattenXRefStreamAsciiResult flatten_result =
+        TryPrepareFlattenXRefStreamToAscii();
+    if (flatten_result == FlattenXRefStreamAsciiResult::kArchiveError) {
+      return Stage::kInvalid;
+    }
+    flatten_xref_stream_to_ascii_ =
+        flatten_result == FlattenXRefStreamAsciiResult::kFlattened;
+    dwLastObjNum = last_obj_num_;
+#endif
     xref_start_ = archive_->CurrentOffset();
 #if defined(ARCH_CPU_64_BITS)
     // EmbedPDF(baidu-large-file-64bit): beyond 10 decimal digits (~9.31 GiB),
     // automatically emit a 64-bit XRef stream in Stage 4 instead of failing.
     if (xref_start_ > kMaxTenDigitXrefOffset) {
       force_64bit_xref_stream_ = true;
+      flatten_xref_stream_to_ascii_ = false;
       stage_ = Stage::kWriteTrailerAndFinish90;
     } else
 #endif
     // EmbedPDF(layer-save): an append-only delta matches the base's
     // cross-reference kind (ISO 32000-1 7.5.8.4).
-    if (!is_incremental_ || !parser_->IsXRefStream()) {
+    // EmbedPDF(baidu-large-file-64bit): unsigned (4 GiB, 9.31 GiB] flattened
+    // XRef-stream saves intentionally emit a cumulative 10-digit ASCII xref.
+    if (!is_incremental_ || !parser_->IsXRefStream()
+#if defined(ARCH_CPU_64_BITS)
+        || flatten_xref_stream_to_ascii_
+#endif
+    ) {
       // EmbedPDF(baidu-large-file-64bit): compute once per save and reuse in
       // kWriteXrefsNotIncremental81 and WriteDoc_Stage4().
       flatten_incremental_ascii_ =
-          is_incremental_ && parser_ && parser_->GetLastXRefOffset() != 0 &&
-          CanFlattenIncrementalAsciiXRef();
+#if defined(ARCH_CPU_64_BITS)
+          flatten_xref_stream_to_ascii_ ||
+#endif
+          (is_incremental_ && parser_ && parser_->GetLastXRefOffset() != 0 &&
+           CanFlattenIncrementalAsciiXRef());
       if (!is_incremental_ || parser_->GetLastXRefOffset() == 0 ||
           flatten_incremental_ascii_) {
         // EmbedPDF(complete-xref): the subsection header is written with the
@@ -1174,8 +1294,11 @@ CPDF_Creator::Stage CPDF_Creator::WriteDoc_Stage4() {
 
   // EmbedPDF(layer-save): an append-only delta matches the base's
   // cross-reference kind (ISO 32000-1 7.5.8.4).
+  // EmbedPDF(baidu-large-file-64bit): omit XRef stream when flattened to
+  // cumulative 10-digit ASCII xref for unsigned (4 GiB, 9.31 GiB] saves.
   bool bXRefStream = is_incremental_ && parser_->IsXRefStream();
 #if defined(ARCH_CPU_64_BITS)
+  bXRefStream = bXRefStream && !flatten_xref_stream_to_ascii_;
   // EmbedPDF(baidu-large-file-64bit): force 64-bit XRef stream above 9.31 GiB.
   bXRefStream = force_64bit_xref_stream_ || bXRefStream;
 #endif
@@ -1257,8 +1380,16 @@ CPDF_Creator::Stage CPDF_Creator::WriteDoc_Stage4() {
 
   // EmbedPDF(save-traversal): /Size can't overflow, and an incremental save
   // never shrinks it below the input's.
+  // EmbedPDF(baidu-large-file-64bit): self-contained flattened tables without
+  // /Prev emit an exact 0..N subsection so /Size matches their entry count.
+#if defined(ARCH_CPU_64_BITS)
+  const bool omit_prev_for_flatten =
+      flatten_xref_stream_32 || flatten_xref_stream_to_ascii_;
+#else
+  const bool omit_prev_for_flatten = flatten_xref_stream_32;
+#endif
   uint32_t size = trailer_size.ValueOrDie();
-  if (is_incremental_) {
+  if (is_incremental_ && !omit_prev_for_flatten) {
     const int original_size =
         parser_->GetCombinedTrailer()->GetIntegerFor("Size");
     if (original_size > 0) {
@@ -1268,7 +1399,9 @@ CPDF_Creator::Stage CPDF_Creator::WriteDoc_Stage4() {
   if (!archive_->WriteString("/Size ") || !archive_->WriteDWord(size)) {
     return Stage::kInvalid;
   }
-  if (is_incremental_ && !flatten_xref_stream_32) {
+  // EmbedPDF(baidu-large-file-64bit): omit /Prev for flattened (2 GiB, 9.31 GiB]
+  // unsigned XRef-stream saves so 32-bit readers never touch the old XRef stream.
+  if (is_incremental_ && !omit_prev_for_flatten) {
     FX_FILESIZE prev = parser_->GetLastXRefOffset();
     if (prev) {
       if (!archive_->WriteString("/Prev ") || !archive_->WriteFilesize(prev)) {
@@ -1565,6 +1698,7 @@ bool CPDF_Creator::Create(Mask<CreateFlags> flags, int32_t file_version) {
   // EmbedPDF(baidu-large-file-64bit): reset forced 64-bit XRef stream flag.
 #if defined(ARCH_CPU_64_BITS)
   force_64bit_xref_stream_ = false;
+  flatten_xref_stream_to_ascii_ = false;
 #endif
   // EmbedPDF(baidu-large-file-64bit): reset cached ASCII flatten decision.
   flatten_incremental_ascii_ = false;
